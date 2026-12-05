@@ -1,169 +1,288 @@
-import pandas as pd
 import numpy as np
+import pandas as pd
+from typing import Any, Dict, List, Optional
 from backend.server.services.stock_service import StockService
+
+
+def _clean_val(v, decimals: int = 2) -> Optional[float]:
+    try:
+        f = float(v)
+        if np.isnan(f) or np.isinf(f):
+            return None
+        return round(f, decimals)
+    except (TypeError, ValueError):
+        return None
+
+
+def _compute_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0):
+    high = df["High"].astype(float)
+    low = df["Low"].astype(float)
+    close = df["Close"].astype(float)
+
+    tr = pd.concat([
+        high - low,
+        (high - close.shift(1)).abs(),
+        (low - close.shift(1)).abs(),
+    ], axis=1).max(axis=1)
+    atr = tr.rolling(window=period).mean()
+
+    hl2 = (high + low) / 2.0
+    upper_basic = hl2 + multiplier * atr
+    lower_basic = hl2 - multiplier * atr
+
+    n = len(df)
+    final_upper = upper_basic.copy()
+    final_lower = lower_basic.copy()
+    supertrend = pd.Series(np.nan, index=df.index, dtype=float)
+    direction = pd.Series(0, index=df.index, dtype=int)  # 1 = bullish, -1 = bearish
+
+    for i in range(period, n):
+        if np.isnan(atr.iloc[i]):
+            continue
+        prev_fu = final_upper.iloc[i - 1]
+        prev_fl = final_lower.iloc[i - 1]
+        prev_c = close.iloc[i - 1]
+
+        if not np.isnan(prev_fu):
+            final_upper.iloc[i] = upper_basic.iloc[i] if (upper_basic.iloc[i] < prev_fu or prev_c > prev_fu) else prev_fu
+        if not np.isnan(prev_fl):
+            final_lower.iloc[i] = lower_basic.iloc[i] if (lower_basic.iloc[i] > prev_fl or prev_c < prev_fl) else prev_fl
+
+        prev_st = supertrend.iloc[i - 1]
+        if np.isnan(prev_st):
+            if close.iloc[i] >= final_lower.iloc[i]:
+                supertrend.iloc[i] = final_lower.iloc[i]
+                direction.iloc[i] = 1
+            else:
+                supertrend.iloc[i] = final_upper.iloc[i]
+                direction.iloc[i] = -1
+        elif prev_st == prev_fu:
+            if close.iloc[i] <= final_upper.iloc[i]:
+                supertrend.iloc[i] = final_upper.iloc[i]
+                direction.iloc[i] = -1
+            else:
+                supertrend.iloc[i] = final_lower.iloc[i]
+                direction.iloc[i] = 1
+        else:
+            if close.iloc[i] >= final_lower.iloc[i]:
+                supertrend.iloc[i] = final_lower.iloc[i]
+                direction.iloc[i] = 1
+            else:
+                supertrend.iloc[i] = final_upper.iloc[i]
+                direction.iloc[i] = -1
+
+    return supertrend, direction
+
+
+def _detect_candlestick_patterns(df: pd.DataFrame) -> List[str]:
+    if len(df) < 2:
+        return []
+    last = df.iloc[-1]
+    prev = df.iloc[-2]
+    o, h, l, c = float(last["Open"]), float(last["High"]), float(last["Low"]), float(last["Close"])
+    po, pc = float(prev["Open"]), float(prev["Close"])
+    body = abs(c - o)
+    rng = max(h - l, 1e-9)
+    upper_wick = h - max(o, c)
+    lower_wick = min(o, c) - l
+
+    patterns = []
+    if body / rng <= 0.1:
+        patterns.append("Doji")
+    if lower_wick >= 2 * max(body, 1e-6) and upper_wick <= 0.3 * max(body, rng * 0.1):
+        patterns.append("Hammer")
+    if upper_wick >= 2 * max(body, 1e-6) and lower_wick <= 0.3 * max(body, rng * 0.1):
+        patterns.append("Shooting Star")
+    if pc < po and c > o and c >= po and o <= pc:
+        patterns.append("Bullish Engulfing")
+    if pc > po and c < o and o >= pc and c <= po:
+        patterns.append("Bearish Engulfing")
+    return patterns
+
 
 class IndicatorService:
     @staticmethod
-    def calculate_indicators(symbol, history_data=None):
+    def compute_indicator_dataframe(df: pd.DataFrame, has_volume: bool = True, annualize_bars: int = 252) -> pd.DataFrame:
         """
-        Calculates indicators for a given stock.
-        Can receive history_data directly as a list of dicts, or fetch it.
+        Compute complete Trend, Momentum, Volatility, Volume (only if has_volume),
+        and Price Action indicators strictly causally (no future leakage).
         """
-        try:
-            if history_data is None:
-                # Fetch 6 months of daily data using StockService
-                history_res = StockService.get_stock_history(symbol, "6M")
-                
-                # Convert list of dicts to DataFrame
-                df = pd.DataFrame(history_res["data"])
-                if df.empty:
-                    return {"error": f"No data found to compute indicators for {symbol}"}, 404
-                
-                df = df.rename(columns={
-                    'open': 'Open', 'high': 'High', 'low': 'Low', 
-                    'close': 'Close', 'volume': 'Volume', 'time': 'Date'
-                })
-                df.set_index('Date', inplace=True)
+        df = df.copy()
+        for col in ("Open", "High", "Low", "Close"):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+        close = df["Close"]
+        high = df["High"]
+        low = df["Low"]
+        open_p = df["Open"]
+
+        # --- 1. Trend Indicators: SMAs & EMAs ---
+        for p in (5, 10, 20, 50, 100, 200):
+            df[f"SMA_{p}"] = close.rolling(window=p).mean()
+        for p in (9, 12, 20, 26, 50, 200):
+            df[f"EMA_{p}"] = close.ewm(span=p, adjust=False).mean()
+
+        # MACD
+        df["MACD"] = df["EMA_12"] - df["EMA_26"]
+        df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+        df["MACD_Hist"] = df["MACD"] - df["MACD_Signal"]
+
+        # True Range & ATR (14)
+        tr = pd.concat([
+            high - low,
+            (high - close.shift(1)).abs(),
+            (low - close.shift(1)).abs(),
+        ], axis=1).max(axis=1)
+        df["ATR"] = tr.rolling(window=14).mean()
+
+        # ADX (14) + DI
+        up_move = high - high.shift(1)
+        down_move = low.shift(1) - low
+        pos_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+        neg_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+        tr_sum = tr.rolling(window=14).mean()
+        df["Plus_DI"] = 100.0 * (pd.Series(pos_dm, index=df.index).rolling(window=14).mean() / (tr_sum + 1e-10))
+        df["Minus_DI"] = 100.0 * (pd.Series(neg_dm, index=df.index).rolling(window=14).mean() / (tr_sum + 1e-10))
+        dx = 100.0 * (df["Plus_DI"] - df["Minus_DI"]).abs() / (df["Plus_DI"] + df["Minus_DI"] + 1e-10)
+        df["ADX"] = dx.rolling(window=14).mean()
+
+        # Supertrend (10, 3)
+        df["Supertrend"], df["Supertrend_Dir"] = _compute_supertrend(df, period=10, multiplier=3.0)
+
+        # Ichimoku Cloud
+        df["Ichimoku_Conv"] = (high.rolling(9).max() + low.rolling(9).min()) / 2.0
+        df["Ichimoku_Base"] = (high.rolling(26).max() + low.rolling(26).min()) / 2.0
+        df["Ichimoku_Span_A"] = (df["Ichimoku_Conv"] + df["Ichimoku_Base"]) / 2.0
+        df["Ichimoku_Span_B"] = (high.rolling(52).max() + low.rolling(52).min()) / 2.0
+
+        # --- 2. Momentum Indicators ---
+        delta = close.diff()
+        gain = delta.clip(lower=0)
+        loss = -delta.clip(upper=0)
+        avg_gain = gain.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+        avg_loss = loss.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+        rs = avg_gain / (avg_loss + 1e-10)
+        df["RSI"] = 100.0 - (100.0 / (1.0 + rs))
+
+        rsi_min = df["RSI"].rolling(14).min()
+        rsi_max = df["RSI"].rolling(14).max()
+        df["Stoch_RSI"] = (df["RSI"] - rsi_min) / (rsi_max - rsi_min + 1e-10)
+
+        low_14 = low.rolling(14).min()
+        high_14 = high.rolling(14).max()
+        df["Stoch_K"] = 100.0 * (close - low_14) / (high_14 - low_14 + 1e-10)
+        df["Stoch_D"] = df["Stoch_K"].rolling(3).mean()
+
+        df["ROC"] = 100.0 * (close - close.shift(12)) / (close.shift(12) + 1e-10)
+        df["Momentum"] = close - close.shift(10)
+
+        tp = (high + low + close) / 3.0
+        tp_sma = tp.rolling(20).mean()
+        tp_mad = tp.rolling(20).apply(lambda x: np.abs(x - x.mean()).mean(), raw=True)
+        df["CCI"] = (tp - tp_sma) / (0.015 * tp_mad + 1e-10)
+        df["Williams_R"] = -100.0 * (high_14 - close) / (high_14 - low_14 + 1e-10)
+
+        # --- 3. Volatility Indicators ---
+        df["BB_Middle"] = df["SMA_20"]
+        df["BB_Std"] = close.rolling(20).std()
+        df["BB_Upper"] = df["BB_Middle"] + 2.0 * df["BB_Std"]
+        df["BB_Lower"] = df["BB_Middle"] - 2.0 * df["BB_Std"]
+        df["BB_Width"] = (df["BB_Upper"] - df["BB_Lower"]) / (df["BB_Middle"] + 1e-10)
+
+        log_ret = np.log(close / close.shift(1).replace(0, np.nan))
+        df["Historical_Vol_20"] = log_ret.rolling(20).std() * np.sqrt(annualize_bars) * 100.0
+        df["Std_Dev_20"] = df["BB_Std"]
+
+        df["Keltner_Middle"] = df["EMA_20"]
+        df["Keltner_Upper"] = df["EMA_20"] + 2.0 * df["ATR"]
+        df["Keltner_Lower"] = df["EMA_20"] - 2.0 * df["ATR"]
+
+        # --- 4. Volume Indicators (Strictly skipped if index has no valid volume) ---
+        if has_volume and "Volume" in df.columns:
+            vol = pd.to_numeric(df["Volume"], errors="coerce").fillna(0.0)
+            if (vol > 0).any():
+                df["Volume"] = vol
+                df["Volume_SMA_20"] = vol.rolling(20).mean()
+                df["Volume_Change_Pct"] = vol.pct_change() * 100.0
+                df["Relative_Volume"] = vol / (df["Volume_SMA_20"] + 1e-10)
+                df["VWAP"] = (tp * vol).cumsum() / (vol.cumsum() + 1e-10)
+                df["OBV"] = (np.sign(close.diff()).fillna(0) * vol).cumsum()
+
+                mf_mult = ((close - low) - (high - close)) / (high - low + 1e-10)
+                df["CMF"] = (mf_mult * vol).rolling(20).sum() / (vol.rolling(20).sum() + 1e-10)
+
+                tp_diff = tp.diff()
+                pos_mf = pd.Series(np.where(tp_diff > 0, tp * vol, 0.0), index=df.index).rolling(14).sum()
+                neg_mf = pd.Series(np.where(tp_diff < 0, tp * vol, 0.0), index=df.index).rolling(14).sum()
+                df["MFI"] = 100.0 - (100.0 / (1.0 + pos_mf / (neg_mf + 1e-10)))
             else:
-                # Convert list of dicts to DataFrame
+                has_volume = False
+
+        if not has_volume:
+            for vcol in ("Volume_SMA_20", "Volume_Change_Pct", "Relative_Volume", "VWAP", "OBV", "CMF", "MFI"):
+                df[vcol] = np.nan
+
+        # --- 5. Price Action: Gap % ---
+        prev_close = close.shift(1)
+        df["Gap_Pct"] = ((open_p - prev_close) / (prev_close + 1e-10)) * 100.0
+
+        return df
+
+    @staticmethod
+    def calculate_indicators(symbol: str, history_data: Optional[List[Dict]] = None, timeframe: str = "6M") -> Dict[str, Any]:
+        """Calculate technical indicators on real Upstox OHLCV bars (or passed history_data)."""
+        try:
+            has_volume = True
+            data_status = "LIVE"
+            if history_data is None:
+                history_res = StockService.get_stock_history(symbol, timeframe)
+                if history_res.get("error") or not history_res.get("data"):
+                    return {
+                        "error": history_res.get("error") or f"No historical candles available for {symbol}",
+                        "data_status": history_res.get("data_status", "DATA UNAVAILABLE"),
+                    }
+                has_volume = bool(history_res.get("has_volume", True))
+                data_status = history_res.get("data_status", "LIVE")
+                df = pd.DataFrame(history_res["data"])
+            else:
                 df = pd.DataFrame(history_data)
                 if df.empty:
-                    return {"error": "History data list is empty"}, 400
-                # Map fields to yfinance style if necessary
-                if 'open' in df.columns:
-                    df = df.rename(columns={
-                        'open': 'Open', 'high': 'High', 'low': 'Low', 
-                        'close': 'Close', 'volume': 'Volume', 'time': 'Date'
-                    })
-                if 'Date' in df.columns:
-                    df.set_index('Date', inplace=True)
-            
-            # 1. Simple Moving Averages
-            df['SMA_20'] = df['Close'].rolling(window=20).mean()
-            df['SMA_50'] = df['Close'].rolling(window=50).mean()
-            df['SMA_100'] = df['Close'].rolling(window=100).mean()
-            df['SMA_200'] = df['Close'].rolling(window=200).mean()
-            
-            # 2. Exponential Moving Averages
-            df['EMA_12'] = df['Close'].ewm(span=12, adjust=False).mean()
-            df['EMA_26'] = df['Close'].ewm(span=26, adjust=False).mean()
-            df['EMA_20'] = df['Close'].ewm(span=20, adjust=False).mean()
-            df['EMA_50'] = df['Close'].ewm(span=50, adjust=False).mean()
-            df['EMA_200'] = df['Close'].ewm(span=200, adjust=False).mean()
-            
-            # 3. Relative Strength Index (RSI - 14)
-            delta = df['Close'].diff()
-            gain = delta.clip(lower=0)
-            loss = -delta.clip(upper=0)
-            avg_gain = gain.rolling(window=14).mean()
-            avg_loss = loss.rolling(window=14).mean()
-            rs = avg_gain / (avg_loss + 1e-10)
-            df['RSI'] = 100 - (100 / (1 + rs))
+                    return {"error": "History data list is empty"}
+                if "has_volume" in df.columns:
+                    has_volume = bool(df["has_volume"].any())
 
-            # Stochastic RSI
-            rsi_min = df['RSI'].rolling(window=14).min()
-            rsi_max = df['RSI'].rolling(window=14).max()
-            df['Stoch_RSI'] = (df['RSI'] - rsi_min) / (rsi_max - rsi_min + 1e-10)
-            
-            # 4. MACD (Moving Average Convergence Divergence)
-            df['MACD'] = df['EMA_12'] - df['EMA_26']
-            df['MACD_Signal'] = df['MACD'].ewm(span=9, adjust=False).mean()
-            df['MACD_Hist'] = df['MACD'] - df['MACD_Signal']
-            
-            # 5. Bollinger Bands (20 period, 2 std dev)
-            df['BB_Middle'] = df['Close'].rolling(window=20).mean()
-            df['BB_Std'] = df['Close'].rolling(window=20).std()
-            df['BB_Upper'] = df['BB_Middle'] + (2 * df['BB_Std'])
-            df['BB_Lower'] = df['BB_Middle'] - (2 * df['BB_Std'])
-            
-            # 6. VWAP (Volume Weighted Average Price)
-            typical_price = (df['High'] + df['Low'] + df['Close']) / 3.0
-            tp_volume = typical_price * df['Volume']
-            df['VWAP'] = tp_volume.cumsum() / (df['Volume'].cumsum() + 1e-10)
-            
-            # 7. ATR (Average True Range)
-            high_low = df['High'] - df['Low']
-            high_close_prev = (df['High'] - df['Close'].shift(1)).abs()
-            low_close_prev = (df['Low'] - df['Close'].shift(1)).abs()
-            tr = pd.concat([high_low, high_close_prev, low_close_prev], axis=1).max(axis=1)
-            df['ATR'] = tr.rolling(window=14).mean()
-            
-            # 8. ADX (Average Directional Index)
-            up_move = df['High'] - df['High'].shift(1)
-            down_move = df['Low'].shift(1) - df['Low']
-            
-            pos_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-            neg_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-            
-            tr_smoothed = tr.rolling(window=14).mean()
-            pos_di = 100 * (pd.Series(pos_dm, index=df.index).rolling(window=14).mean() / (tr_smoothed + 1e-10))
-            neg_di = 100 * (pd.Series(neg_dm, index=df.index).rolling(window=14).mean() / (tr_smoothed + 1e-10))
-            
-            dx = 100 * (pos_di - neg_di).abs() / (pos_di + neg_di + 1e-10)
-            df['ADX'] = dx.rolling(window=14).mean()
-            
-            # 9. CCI (Commodity Channel Index)
-            tp = (df['High'] + df['Low'] + df['Close']) / 3.0
-            tp_sma = tp.rolling(window=20).mean()
-            tp_mad = tp.rolling(window=20).apply(lambda x: np.abs(x - x.mean()).mean(), raw=True)
-            df['CCI'] = (tp - tp_sma) / (0.015 * tp_mad + 1e-10)
-            
-            # 10. ROC (Rate of Change)
-            df['ROC'] = 100 * (df['Close'] - df['Close'].shift(12)) / (df['Close'].shift(12) + 1e-10)
-            
-            # 11. OBV (On-Balance Volume)
-            df['OBV'] = (np.sign(df['Close'].diff()) * df['Volume']).fillna(0).cumsum()
-            
-            # 12. CMF (Chaikin Money Flow)
-            mf_multiplier = ((df['Close'] - df['Low']) - (df['High'] - df['Close'])) / (df['High'] - df['Low'] + 1e-10)
-            mf_volume = mf_multiplier * df['Volume']
-            df['CMF'] = mf_volume.rolling(window=20).sum() / (df['Volume'].rolling(window=20).sum() + 1e-10)
-            
-            # 13. MFI (Money Flow Index)
-            tp_diff = tp.diff()
-            pos_mf = np.where(tp_diff > 0, tp * df['Volume'], 0.0)
-            neg_mf = np.where(tp_diff < 0, tp * df['Volume'], 0.0)
-            
-            pos_mf_sum = pd.Series(pos_mf, index=df.index).rolling(window=14).sum()
-            neg_mf_sum = pd.Series(neg_mf, index=df.index).rolling(window=14).sum()
-            
-            m_ratio = pos_mf_sum / (neg_mf_sum + 1e-10)
-            df['MFI'] = 100 - (100 / (1 + m_ratio))
-            
-            # 14. Williams %R
-            high_14 = df['High'].rolling(window=14).max()
-            low_14 = df['Low'].rolling(window=14).min()
-            df['Williams_R'] = -100 * (high_14 - df['Close']) / (high_14 - low_14 + 1e-10)
-            
-            # 15. Momentum
-            df['Momentum'] = df['Close'] - df['Close'].shift(10)
-            
-            # 16. Ichimoku
-            df['Ichimoku_Conv'] = (df['High'].rolling(window=9).max() + df['Low'].rolling(window=9).min()) / 2.0
-            df['Ichimoku_Base'] = (df['High'].rolling(window=26).max() + df['Low'].rolling(window=26).min()) / 2.0
+            rename_map = {
+                "open": "Open", "high": "High", "low": "Low",
+                "close": "Close", "volume": "Volume", "time": "Date",
+            }
+            df = df.rename(columns={k: v for k, v in rename_map.items() if k in df.columns})
+            if len(df) < 15:
+                return {"error": f"Insufficient bars ({len(df)}) to compute reliable indicators for {symbol}. Need >= 15 bars."}
 
-            # 17. Support and Resistance Levels (using high/low of last 30 periods)
-            recent_data = df.tail(30)
-            max_high = float(recent_data['High'].max())
-            min_low = float(recent_data['Low'].min())
-            
-            # Pivot points calculation (Standard)
-            last_row = df.iloc[-1]
-            p_high = float(last_row['High'])
-            p_low = float(last_row['Low'])
-            p_close = float(last_row['Close'])
-            
+            annualize = 252 if timeframe.upper() in ("1M", "3M", "6M", "1Y", "3Y", "5Y") else 252 * 25
+            df = IndicatorService.compute_indicator_dataframe(df, has_volume=has_volume, annualize_bars=annualize)
+
+            last = df.iloc[-1]
+            prev = df.iloc[-2]
+            close_price = float(last["Close"])
+
+            # Support & Resistance
+            recent = df.tail(min(30, len(df)))
+            support_30d = float(recent["Low"].min())
+            resistance_30d = float(recent["High"].max())
+
+            # Standard Pivot Points using previous completed candle
+            p_high, p_low, p_close = float(prev["High"]), float(prev["Low"]), float(prev["Close"])
             pivot = (p_high + p_low + p_close) / 3.0
-            r1 = (2.0 * pivot) - p_low
-            s1 = (2.0 * pivot) - p_high
+            r1 = 2.0 * pivot - p_low
+            s1 = 2.0 * pivot - p_high
             r2 = pivot + (p_high - p_low)
             s2 = pivot - (p_high - p_low)
-            
-            # 18. Fibonacci Retracement Levels
-            total_high = float(df['High'].max())
-            total_low = float(df['Low'].min())
+
+            # Fibonacci Retracement
+            total_high = float(df["High"].max())
+            total_low = float(df["Low"].min())
             diff = total_high - total_low
-            
             fib_levels = {
                 "0%": round(total_low, 2),
                 "23.6%": round(total_low + 0.236 * diff, 2),
@@ -171,173 +290,212 @@ class IndicatorService:
                 "50.0%": round(total_low + 0.500 * diff, 2),
                 "61.8%": round(total_low + 0.618 * diff, 2),
                 "78.6%": round(total_low + 0.786 * diff, 2),
-                "100%": round(total_high, 2)
+                "100%": round(total_high, 2),
             }
-            
-            # Extract last values for indicators
-            last_val = df.iloc[-1]
-            close_price = last_val['Close']
-            
-            # 19. Consolidated Buy/Sell Signal Generation
-            signals = []
-            buy_score = 0
-            sell_score = 0
-            
-            # RSI Analysis
-            current_rsi = last_val['RSI']
-            if not np.isnan(current_rsi):
-                if current_rsi < 30:
-                    signals.append("RSI is Oversold (<30) - Bullish reversal potential")
-                    buy_score += 2
-                elif current_rsi > 70:
-                    signals.append("RSI is Overbought (>70) - Bearish reversal potential")
-                    sell_score += 2
-                elif current_rsi < 45:
-                    signals.append("RSI is moderately low - Mild bullish momentum")
-                    buy_score += 0.5
-                elif current_rsi > 55:
-                    signals.append("RSI is moderately high - Mild bearish momentum")
-                    sell_score += 0.5
-                    
-            # MACD Analysis
-            macd = last_val['MACD']
-            signal = last_val['MACD_Signal']
-            if not (np.isnan(macd) or np.isnan(signal)):
-                if macd > signal:
-                    signals.append("MACD Line is above Signal Line - Bullish crossover momentum")
-                    buy_score += 1.5
-                else:
-                    signals.append("MACD Line is below Signal Line - Bearish crossover momentum")
-                    sell_score += 1.5
-                    
-            # Bollinger Bands Analysis
-            bb_upper = last_val['BB_Upper']
-            bb_lower = last_val['BB_Lower']
-            if not (np.isnan(bb_upper) or np.isnan(bb_lower)):
-                if close_price <= bb_lower:
-                    signals.append("Price touches lower Bollinger Band - Potential bounce/oversold")
-                    buy_score += 1.5
-                elif close_price >= bb_upper:
-                    signals.append("Price touches upper Bollinger Band - Potential pullback/overbought")
-                    sell_score += 1.5
 
-            # CMF Analysis
-            cmf = last_val['CMF']
-            if not np.isnan(cmf):
-                if cmf > 0.1:
-                    signals.append("CMF indicates solid institutional accumulation flows")
-                    buy_score += 1.0
-                elif cmf < -0.1:
-                    signals.append("CMF indicates institutional distribution pressure")
-                    sell_score += 1.0
-                    
-            # Moving Averages Crossover
-            sma_20 = last_val['SMA_20']
-            sma_50 = last_val['SMA_50']
-            if not (np.isnan(sma_20) or np.isnan(sma_50)):
-                if sma_20 > sma_50:
-                    signals.append("Short-term SMA (20) is above Medium-term SMA (50) - Bullish crossover")
-                    buy_score += 1.0
-                else:
-                    signals.append("Short-term SMA (20) is below Medium-term SMA (50) - Bearish crossover")
-                    sell_score += 1.0
-
-            # ADX Volatility Strength
-            adx = last_val['ADX']
-            if not np.isnan(adx):
-                if adx > 25:
-                    signals.append(f"ADX strength indicates a strong prevailing trend ({adx:.1f})")
-                else:
-                    signals.append(f"ADX indicates range-bound consolidation ({adx:.1f})")
-
-            # Final Action Recommendation
-            total_points = buy_score + sell_score
-            if total_points == 0:
-                recommendation = "HOLD"
-                confidence = 50.0
+            # Breakout detection (excluding current bar from prior 20-bar high/low)
+            prior_20 = df.iloc[-21:-1] if len(df) >= 21 else df.iloc[:-1]
+            prior_high_20 = float(prior_20["High"].max())
+            prior_low_20 = float(prior_20["Low"].min())
+            if close_price > prior_high_20:
+                breakout_signal = "BULLISH_BREAKOUT"
+            elif close_price < prior_low_20:
+                breakout_signal = "BEARISH_BREAKDOWN"
             else:
-                buy_ratio = buy_score / total_points
-                if buy_ratio >= 0.80:
-                    recommendation = "STRONG BUY"
-                    confidence = round(buy_ratio * 100, 1)
-                elif buy_ratio >= 0.60:
-                    recommendation = "BUY"
-                    confidence = round(buy_ratio * 100, 1)
-                elif buy_ratio <= 0.20:
-                    recommendation = "STRONG SELL"
-                    confidence = round((1 - buy_ratio) * 100, 1)
-                elif buy_ratio <= 0.40:
-                    recommendation = "SELL"
-                    confidence = round((1 - buy_ratio) * 100, 1)
-                else:
-                    recommendation = "HOLD"
-                    confidence = round((1 - abs(buy_ratio - 0.5)) * 100, 1)
+                breakout_signal = "CONSOLIDATION"
 
-            # Targets & Ranges using ATR (fallback ATR to 2% of price if NaN)
-            atr_val = last_val['ATR'] if not np.isnan(last_val['ATR']) else (close_price * 0.02)
-            
-            entry_low = round(close_price * 0.985, 2)
+            # Trend classification
+            sma20 = _clean_val(last.get("SMA_20"))
+            sma50 = _clean_val(last.get("SMA_50"))
+            if sma20 and sma50:
+                if close_price > sma20 > sma50:
+                    price_trend = "UPTREND"
+                elif close_price < sma20 < sma50:
+                    price_trend = "DOWNTREND"
+                else:
+                    price_trend = "SIDEWAYS"
+            else:
+                price_trend = "UPTREND" if close_price > float(prev["Close"]) else "DOWNTREND"
+
+            gap_pct = _clean_val(last.get("Gap_Pct"), 2) or 0.0
+            gap_type = "GAP_UP" if gap_pct >= 0.4 else ("GAP_DOWN" if gap_pct <= -0.4 else "FLAT")
+            candlestick_patterns = _detect_candlestick_patterns(df)
+
+            # Technical rule-based summary (distinct from ML Random Forest!)
+            signals: List[str] = []
+            buy_score, sell_score = 0.0, 0.0
+
+            rsi_v = _clean_val(last.get("RSI"))
+            if rsi_v is not None:
+                if rsi_v < 30:
+                    signals.append(f"RSI ({rsi_v:.1f}) is Oversold (<30) - Bullish reversal watch")
+                    buy_score += 2.0
+                elif rsi_v > 70:
+                    signals.append(f"RSI ({rsi_v:.1f}) is Overbought (>70) - Pullback watch")
+                    sell_score += 2.0
+                elif rsi_v > 55:
+                    signals.append(f"RSI ({rsi_v:.1f}) reflects positive momentum")
+                    buy_score += 0.5
+                elif rsi_v < 45:
+                    signals.append(f"RSI ({rsi_v:.1f}) reflects weak momentum")
+                    sell_score += 0.5
+
+            macd_v = _clean_val(last.get("MACD"))
+            macds_v = _clean_val(last.get("MACD_Signal"))
+            if macd_v is not None and macds_v is not None:
+                if macd_v > macds_v:
+                    signals.append("MACD above Signal Line - Bullish momentum")
+                    buy_score += 1.5
+                else:
+                    signals.append("MACD below Signal Line - Bearish momentum")
+                    sell_score += 1.5
+
+            st_dir = int(last.get("Supertrend_Dir") or 0)
+            if st_dir == 1:
+                signals.append("Supertrend is Bullish")
+                buy_score += 1.2
+            elif st_dir == -1:
+                signals.append("Supertrend is Bearish")
+                sell_score += 1.2
+
+            bb_u = _clean_val(last.get("BB_Upper"))
+            bb_l = _clean_val(last.get("BB_Lower"))
+            if bb_u is not None and bb_l is not None:
+                if close_price <= bb_l:
+                    signals.append("Price near lower Bollinger Band - Potential mean reversion bounce")
+                    buy_score += 1.0
+                elif close_price >= bb_u:
+                    signals.append("Price near upper Bollinger Band - Extended upper band")
+                    sell_score += 1.0
+
+            if sma20 and sma50:
+                if sma20 > sma50:
+                    signals.append("SMA 20 above SMA 50 - Positive medium-term alignment")
+                    buy_score += 1.0
+                else:
+                    signals.append("SMA 20 below SMA 50 - Negative medium-term alignment")
+                    sell_score += 1.0
+
+            adx_v = _clean_val(last.get("ADX"))
+            if adx_v is not None:
+                signals.append(
+                    f"ADX ({adx_v:.1f}) indicates {'strong trend' if adx_v > 25 else 'range-bound consolidation'}"
+                )
+
+            total_pts = buy_score + sell_score
+            if total_pts == 0:
+                recommendation, confidence = "HOLD", 50.0
+            else:
+                ratio = buy_score / total_pts
+                if ratio >= 0.78:
+                    recommendation, confidence = "STRONG BUY", round(ratio * 100, 1)
+                elif ratio >= 0.60:
+                    recommendation, confidence = "BUY", round(ratio * 100, 1)
+                elif ratio <= 0.22:
+                    recommendation, confidence = "STRONG SELL", round((1 - ratio) * 100, 1)
+                elif ratio <= 0.40:
+                    recommendation, confidence = "SELL", round((1 - ratio) * 100, 1)
+                else:
+                    recommendation, confidence = "HOLD", round((1 - abs(ratio - 0.5)) * 100, 1)
+
+            atr_val = _clean_val(last.get("ATR")) or (close_price * 0.02)
+            entry_low = round(close_price * 0.99, 2)
             entry_high = round(close_price * 1.01, 2)
-            
             if "BUY" in recommendation:
-                stop_loss = round(close_price - (2.0 * atr_val), 2)
-                target_1 = round(close_price + (2.0 * atr_val), 2)
-                target_2 = round(close_price + (4.0 * atr_val), 2)
+                stop_loss = round(close_price - 2.0 * atr_val, 2)
+                target_1 = round(close_price + 2.0 * atr_val, 2)
+                target_2 = round(close_price + 4.0 * atr_val, 2)
                 expected_return = round(((target_2 - close_price) / close_price) * 100, 1)
             elif "SELL" in recommendation:
-                stop_loss = round(close_price + (2.0 * atr_val), 2)
-                target_1 = round(close_price - (2.0 * atr_val), 2)
-                target_2 = round(close_price - (4.0 * atr_val), 2)
+                stop_loss = round(close_price + 2.0 * atr_val, 2)
+                target_1 = round(close_price - 2.0 * atr_val, 2)
+                target_2 = round(close_price - 4.0 * atr_val, 2)
                 expected_return = round(((close_price - target_2) / close_price) * 100, 1)
             else:
-                stop_loss = round(close_price - (1.5 * atr_val), 2)
-                target_1 = round(close_price + (1.5 * atr_val), 2)
-                target_2 = round(close_price + (3.0 * atr_val), 2)
+                stop_loss = round(close_price - 1.5 * atr_val, 2)
+                target_1 = round(close_price + 1.5 * atr_val, 2)
+                target_2 = round(close_price + 3.0 * atr_val, 2)
                 expected_return = round(((target_1 - close_price) / close_price) * 100, 1)
 
-            # Package output indicators for latest day
-            indicator_summary = {
-                "close_price": round(float(close_price), 2),
+            has_valid_vol = has_volume and _clean_val(last.get("Volume")) is not None
+
+            return {
+                "symbol": symbol,
+                "close_price": round(close_price, 2),
+                "has_volume": has_valid_vol,
+                "data_status": data_status,
+                "bars_used": len(df),
                 "indicators": {
-                    "SMA_20": round(float(last_val['SMA_20']), 2) if not np.isnan(last_val['SMA_20']) else None,
-                    "SMA_50": round(float(last_val['SMA_50']), 2) if not np.isnan(last_val['SMA_50']) else None,
-                    "SMA_100": round(float(last_val['SMA_100']), 2) if not np.isnan(last_val['SMA_100']) else None,
-                    "SMA_200": round(float(last_val['SMA_200']), 2) if not np.isnan(last_val['SMA_200']) else None,
-                    "EMA_20": round(float(last_val['EMA_20']), 2) if not np.isnan(last_val['EMA_20']) else None,
-                    "EMA_50": round(float(last_val['EMA_50']), 2) if not np.isnan(last_val['EMA_50']) else None,
-                    "EMA_200": round(float(last_val['EMA_200']), 2) if not np.isnan(last_val['EMA_200']) else None,
-                    "RSI": round(float(last_val['RSI']), 2) if not np.isnan(last_val['RSI']) else None,
-                    "Stoch_RSI": round(float(last_val['Stoch_RSI']), 2) if not np.isnan(last_val['Stoch_RSI']) else None,
-                    "MACD": round(float(last_val['MACD']), 2) if not np.isnan(last_val['MACD']) else None,
-                    "MACD_Signal": round(float(last_val['MACD_Signal']), 2) if not np.isnan(last_val['MACD_Signal']) else None,
-                    "MACD_Hist": round(float(last_val['MACD_Hist']), 2) if not np.isnan(last_val['MACD_Hist']) else None,
-                    "BB_Upper": round(float(last_val['BB_Upper']), 2) if not np.isnan(last_val['BB_Upper']) else None,
-                    "BB_Middle": round(float(last_val['BB_Middle']), 2) if not np.isnan(last_val['BB_Middle']) else None,
-                    "BB_Lower": round(float(last_val['BB_Lower']), 2) if not np.isnan(last_val['BB_Lower']) else None,
-                    "VWAP": round(float(last_val['VWAP']), 2) if not np.isnan(last_val['VWAP']) else None,
-                    "ADX": round(float(last_val['ADX']), 2) if not np.isnan(last_val['ADX']) else None,
-                    "ATR": round(float(last_val['ATR']), 2) if not np.isnan(last_val['ATR']) else None,
-                    "CCI": round(float(last_val['CCI']), 2) if not np.isnan(last_val['CCI']) else None,
-                    "ROC": round(float(last_val['ROC']), 2) if not np.isnan(last_val['ROC']) else None,
-                    "OBV": round(float(last_val['OBV']), 2) if not np.isnan(last_val['OBV']) else None,
-                    "CMF": round(float(last_val['CMF']), 2) if not np.isnan(last_val['CMF']) else None,
-                    "MFI": round(float(last_val['MFI']), 2) if not np.isnan(last_val['MFI']) else None,
-                    "Williams_R": round(float(last_val['Williams_R']), 2) if not np.isnan(last_val['Williams_R']) else None,
-                    "Momentum": round(float(last_val['Momentum']), 2) if not np.isnan(last_val['Momentum']) else None,
-                    "Ichimoku_Conv": round(float(last_val['Ichimoku_Conv']), 2) if not np.isnan(last_val['Ichimoku_Conv']) else None,
-                    "Ichimoku_Base": round(float(last_val['Ichimoku_Base']), 2) if not np.isnan(last_val['Ichimoku_Base']) else None
+                    "SMA_5": _clean_val(last.get("SMA_5")),
+                    "SMA_10": _clean_val(last.get("SMA_10")),
+                    "SMA_20": _clean_val(last.get("SMA_20")),
+                    "SMA_50": _clean_val(last.get("SMA_50")),
+                    "SMA_100": _clean_val(last.get("SMA_100")),
+                    "SMA_200": _clean_val(last.get("SMA_200")),
+                    "EMA_9": _clean_val(last.get("EMA_9")),
+                    "EMA_12": _clean_val(last.get("EMA_12")),
+                    "EMA_20": _clean_val(last.get("EMA_20")),
+                    "EMA_26": _clean_val(last.get("EMA_26")),
+                    "EMA_50": _clean_val(last.get("EMA_50")),
+                    "EMA_200": _clean_val(last.get("EMA_200")),
+                    "RSI": _clean_val(last.get("RSI")),
+                    "Stoch_RSI": _clean_val(last.get("Stoch_RSI"), 3),
+                    "Stoch_K": _clean_val(last.get("Stoch_K")),
+                    "Stoch_D": _clean_val(last.get("Stoch_D")),
+                    "MACD": _clean_val(last.get("MACD")),
+                    "MACD_Signal": _clean_val(last.get("MACD_Signal")),
+                    "MACD_Hist": _clean_val(last.get("MACD_Hist")),
+                    "ADX": _clean_val(last.get("ADX")),
+                    "Plus_DI": _clean_val(last.get("Plus_DI")),
+                    "Minus_DI": _clean_val(last.get("Minus_DI")),
+                    "Supertrend": _clean_val(last.get("Supertrend")),
+                    "Supertrend_Direction": "BULLISH" if st_dir == 1 else ("BEARISH" if st_dir == -1 else "NEUTRAL"),
+                    "Ichimoku_Conv": _clean_val(last.get("Ichimoku_Conv")),
+                    "Ichimoku_Base": _clean_val(last.get("Ichimoku_Base")),
+                    "Ichimoku_Span_A": _clean_val(last.get("Ichimoku_Span_A")),
+                    "Ichimoku_Span_B": _clean_val(last.get("Ichimoku_Span_B")),
+                    "BB_Upper": _clean_val(last.get("BB_Upper")),
+                    "BB_Middle": _clean_val(last.get("BB_Middle")),
+                    "BB_Lower": _clean_val(last.get("BB_Lower")),
+                    "BB_Width": _clean_val(last.get("BB_Width"), 4),
+                    "Keltner_Upper": _clean_val(last.get("Keltner_Upper")),
+                    "Keltner_Middle": _clean_val(last.get("Keltner_Middle")),
+                    "Keltner_Lower": _clean_val(last.get("Keltner_Lower")),
+                    "ATR": _clean_val(last.get("ATR")),
+                    "Historical_Volatility": _clean_val(last.get("Historical_Vol_20")),
+                    "Std_Dev_20": _clean_val(last.get("Std_Dev_20")),
+                    "CCI": _clean_val(last.get("CCI")),
+                    "ROC": _clean_val(last.get("ROC")),
+                    "Momentum": _clean_val(last.get("Momentum")),
+                    "Williams_R": _clean_val(last.get("Williams_R")),
+                    # Volume indicators (None when index has no valid volume)
+                    "Volume": int(last["Volume"]) if has_valid_vol else None,
+                    "Volume_SMA_20": _clean_val(last.get("Volume_SMA_20"), 0) if has_valid_vol else None,
+                    "Volume_Change_Pct": _clean_val(last.get("Volume_Change_Pct")) if has_valid_vol else None,
+                    "Relative_Volume": _clean_val(last.get("Relative_Volume")) if has_valid_vol else None,
+                    "VWAP": _clean_val(last.get("VWAP")) if has_valid_vol else None,
+                    "OBV": _clean_val(last.get("OBV"), 0) if has_valid_vol else None,
+                    "CMF": _clean_val(last.get("CMF"), 3) if has_valid_vol else None,
+                    "MFI": _clean_val(last.get("MFI")) if has_valid_vol else None,
+                },
+                "price_action": {
+                    "price_trend": price_trend,
+                    "breakout_signal": breakout_signal,
+                    "candlestick_patterns": candlestick_patterns,
+                    "gap_percent": gap_pct,
+                    "gap_type": gap_type,
                 },
                 "levels": {
-                    "support_30d": round(min_low, 2),
-                    "resistance_30d": round(max_high, 2),
+                    "support_30d": round(support_30d, 2),
+                    "resistance_30d": round(resistance_30d, 2),
                     "pivot_points": {
                         "PP": round(pivot, 2),
                         "R1": round(r1, 2),
                         "S1": round(s1, 2),
                         "R2": round(r2, 2),
-                        "S2": round(s2, 2)
+                        "S2": round(s2, 2),
                     },
-                    "fibonacci_retracement": fib_levels
+                    "fibonacci_retracement": fib_levels,
                 },
                 "signal": {
                     "recommendation": recommendation,
@@ -347,11 +505,8 @@ class IndicatorService:
                     "target_1": target_1,
                     "target_2": target_2,
                     "expected_return": expected_return,
-                    "reasons": signals
-                }
+                    "reasons": signals,
+                },
             }
-            
-            return indicator_summary
-            
         except Exception as e:
-            return {"error": f"Failed to calculate indicators for {symbol}: {str(e)}"}, 500
+            return {"error": f"Failed to calculate indicators for {symbol}: {str(e)}"}

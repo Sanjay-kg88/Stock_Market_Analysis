@@ -246,10 +246,17 @@ const Watchlist = () => {
                         </td>
                         <td className="py-4 px-2 text-white font-medium max-w-[150px] truncate">{item.name}</td>
                         <td className="py-4 px-2">
-                          <p className="text-white font-bold">₹{item.current_price?.toLocaleString()}</p>
-                          <span className={`text-[10px] font-bold ${isBullish ? 'text-brand-success' : 'text-brand-danger'}`}>
-                            {item.change_percent >= 0 ? '+' : ''}{item.change_percent?.toFixed(2)}%
-                          </span>
+                          <p className="text-white font-bold">{item.current_price ? `₹${item.current_price.toLocaleString('en-IN')}` : '—'}</p>
+                          <div className="flex items-center gap-1 mt-0.5">
+                            {item.change_percent !== null && item.change_percent !== undefined ? (
+                              <span className={`text-[10px] font-bold ${isBullish ? 'text-brand-success' : 'text-brand-danger'}`}>
+                                {item.change_percent >= 0 ? '+' : ''}{item.change_percent.toFixed(2)}%
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-brand-muted">{item.data_status || 'UNAVAILABLE'}</span>
+                            )}
+                            <span className="text-[8px] font-black text-brand-primary bg-brand-primary/10 px-1 rounded uppercase">Upstox</span>
+                          </div>
                         </td>
                         <td className="py-4 px-2">
                           {item.target_reached ? (

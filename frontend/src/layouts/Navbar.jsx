@@ -5,6 +5,7 @@ import { useTheme } from '../context/ThemeContext';
 import { searchStocks } from '../services/stockService';
 import { getNotifications } from '../services/dashboardService';
 import { FiSearch, FiSun, FiMoon, FiBell, FiX } from 'react-icons/fi';
+import NseStatusBadge from '../components/NseStatusBadge';
 
 const Navbar = () => {
   const { symbol, selectStock } = useStock();
@@ -92,7 +93,7 @@ const Navbar = () => {
           <FiSearch className="text-brand-muted text-base mr-2" />
           <input
             type="text"
-            placeholder="Search stocks (e.g. Reliance, INFY, AAPL)..."
+            placeholder="Search NSE/BSE stocks & indices (e.g. Reliance, TCS, NIFTY 50)..."
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -105,19 +106,19 @@ const Navbar = () => {
         
         {/* Dropdown Suggestions */}
         {showDropdown && suggestions.length > 0 && (
-          <ul className="absolute top-11 left-0 z-50 w-full rounded-lg border border-brand-border bg-brand-surface py-2 shadow-2xl">
+          <ul className="absolute top-11 left-0 z-50 max-h-80 overflow-y-auto w-full rounded-lg border border-brand-border bg-brand-surface py-2 shadow-2xl">
             {suggestions.map((item) => (
               <li
-                key={item.symbol}
+                key={item.instrument_key || item.symbol}
                 onClick={() => handleSelect(item.symbol)}
                 className="flex items-center justify-between px-4 py-2 hover:bg-brand-active cursor-pointer"
               >
-                <div>
-                  <span className="font-bold text-xs text-brand-text">{item.symbol}</span>
-                  <span className="text-[10px] text-brand-muted ml-2">{item.name}</span>
+                <div className="min-w-0 pr-2">
+                  <span className="font-bold text-xs text-brand-text">{item.trading_symbol || item.symbol}</span>
+                  <span className="text-[10px] text-brand-muted ml-2 truncate">{item.name}</span>
                 </div>
-                <span className="text-[9px] font-semibold text-brand-primary bg-brand-primary/10 px-2 py-0.5 rounded uppercase">
-                  {item.sector}
+                <span className="text-[9px] font-semibold text-brand-primary bg-brand-primary/10 px-2 py-0.5 rounded uppercase shrink-0">
+                  {item.exchange || item.sector}
                 </span>
               </li>
             ))}
@@ -127,6 +128,9 @@ const Navbar = () => {
 
       {/* Header Actions */}
       <div className="flex items-center gap-4">
+        {/* NSE Market Status Badge */}
+        <NseStatusBadge />
+
         {/* Active Stock Ticker Badge */}
         <div className="hidden items-center gap-1.5 rounded-full bg-brand-bg border border-brand-border px-3 py-1 text-xs font-semibold text-brand-primary md:flex">
           <span className="h-2 w-2 animate-pulse rounded-full bg-brand-success"></span>

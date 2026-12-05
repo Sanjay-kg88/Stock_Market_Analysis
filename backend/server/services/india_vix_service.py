@@ -1,539 +1,315 @@
-import yfinance as yf
-import pandas as pd
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
 import numpy as np
-import random
-from datetime import datetime, timedelta
-from backend.server.utils.circuit_breaker import CircuitBreaker
+import pandas as pd
+from backend.server.database.mongodb import db
+from backend.server.services.fno_service import FnoService
+from backend.server.services.stock_service import StockService
+from backend.server.services.upstox_auth_service import UpstoxAuthService
+from backend.server.utils.config import Config
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
 
 class IndiaVixService:
+    """
+    India VIX Volatility Intelligence backed strictly by Upstox data.
+    Explicitly separates Implied Volatility (India VIX = 30-day forward NIFTY 50 IV)
+    from Realized Historical Volatility (annualized NIFTY 50 return std dev).
+    """
+
     @staticmethod
-    def get_vix_data():
-        """
-        Fetches live India VIX level and daily analysis.
-        """
-        if CircuitBreaker.is_tripped():
+    def _classify_regime(vix_val: float) -> Dict[str, str]:
+        if vix_val <= 13.0:
             return {
-                "vix_value": 14.25,
-                "change": 0.15,
-                "change_percent": 1.06,
-                "status": "NORMAL",
-                "description": "VIX data temporarily offline (Circuit Breaker Active). Serving historical baseline."
+                "regime": "LOW",
+                "status": "LOW",
+                "description": "India VIX is low (<=13). Market sentiment is calm/complacent with low near-term implied swings.",
             }
-            
-        try:
-            session = CircuitBreaker.get_session()
-            ticker = yf.Ticker("^INDIAVIX", session=session)
-            hist = ticker.history(period="5d", interval="1d")
-            
-            if hist.empty:
+        if vix_val <= 18.0:
+            return {
+                "regime": "MODERATE",
+                "status": "NORMAL",
+                "description": "India VIX is in a moderate/healthy range (13-18). Standard equity and swing risk parameters apply.",
+            }
+        if vix_val <= 25.0:
+            return {
+                "regime": "HIGH",
+                "status": "HIGH",
+                "description": "India VIX is elevated (18-25). Uncertainty is rising; expect wider intraday swings and consider hedges.",
+            }
+        return {
+            "regime": "EXTREME",
+            "status": "EXTREME",
+            "description": "India VIX indicates extreme fear (>25). Significant downside risk and heightened volatility expected.",
+        }
+
+    @staticmethod
+    def get_vix_data() -> Dict[str, Any]:
+        auth = UpstoxAuthService.get_status()
+        if not auth.get("authenticated"):
+            return {
+                "vix_value": None,
+                "change": None,
+                "change_percent": None,
+                "status": auth.get("status", "API_DISCONNECTED"),
+                "regime": "UNAVAILABLE",
+                "data_status": auth.get("status", "API_DISCONNECTED"),
+                "description": auth.get("error") or "Upstox credentials required for live India VIX.",
+                "provider": "Upstox",
+            }
+
+        profile = StockService.get_stock_profile(Config.INDIA_VIX_KEY)
+        if "error" in profile or not profile.get("live_price"):
+            # Fall back to latest daily candle if quote endpoint omits index
+            hist = StockService.get_stock_history(Config.INDIA_VIX_KEY, "1M")
+            candles = hist.get("data", [])
+            if not candles:
                 return {
-                    "vix_value": 14.5,
-                    "change": 0.0,
-                    "change_percent": 0.0,
-                    "status": "NORMAL",
-                    "description": "Volatility is currently low (Calculated from baseline estimates)."
+                    "vix_value": None,
+                    "status": "DATA_UNAVAILABLE",
+                    "regime": "UNAVAILABLE",
+                    "data_status": profile.get("data_status", "DATA UNAVAILABLE"),
+                    "description": profile.get("error") or "India VIX quote unavailable from Upstox.",
+                    "provider": "Upstox",
                 }
-                
-            last_row = hist.iloc[-1]
-            prev_row = hist.iloc[-2] if len(hist) > 1 else last_row
-            
-            vix_val = float(last_row['Close'])
-            prev_val = float(prev_row['Close'])
-            change = vix_val - prev_val
-            pct_change = (change / prev_val) * 100 if prev_val else 0.0
-            
-            # Analyze volatility level
-            if vix_val <= 13.0:
-                status = "COMPLACENT"
-                desc = "India VIX is very low. Market sentiment is highly stable, indicating potential complacency. Low near-term risk."
-            elif vix_val <= 18.0:
-                status = "NORMAL"
-                desc = "India VIX is in a normal/healthy range. Market movement is steady with standard risk-return expectations."
-            elif vix_val <= 25.0:
-                status = "ELEVATED"
-                desc = "India VIX is elevated. Market uncertainty is rising. Expect higher fluctuations and hedge portfolios."
-            else:
-                status = "HIGH FEAR"
-                desc = "India VIX indicates extreme panic/fear in the market. Significant downside risk and heightened daily swings are likely."
-                
+            last = candles[-1]
+            prev = candles[-2] if len(candles) > 1 else last
+            vix_val = float(last["close"])
+            prev_close = float(prev["close"])
+            chg = round(vix_val - prev_close, 2)
+            pct = round((chg / prev_close) * 100, 2) if prev_close else 0.0
+            cls_info = IndiaVixService._classify_regime(vix_val)
             return {
                 "vix_value": round(vix_val, 2),
-                "change": round(change, 2),
-                "change_percent": round(pct_change, 2),
-                "status": status,
-                "description": desc,
-                "timestamp": hist.index[-1].strftime('%Y-%m-%d')
-            }
-        except Exception as e:
-            print(f"Error fetching India VIX: {str(e)}")
-            CircuitBreaker.record_failure()
-            return {
-                "vix_value": 14.25,
-                "change": 0.15,
-                "change_percent": 1.06,
-                "status": "NORMAL",
-                "description": "VIX data temporarily unavailable. Serving historical baseline."
-            }
-            
-    @staticmethod
-    def get_vix_correlation(days=30):
-        """
-        Calculates correlation between Nifty 50 and India VIX.
-        Usually they are highly negatively correlated (as VIX rises, Nifty falls).
-        """
-        if CircuitBreaker.is_tripped():
-            return {
-                "correlation": -0.82,
-                "days": days,
-                "advice": "India VIX and Nifty 50 exhibit strong inverse correlation (-0.82). Hedges recommended when VIX crosses 18."
-            }
-            
-        try:
-            session = CircuitBreaker.get_session()
-            vix = yf.Ticker("^INDIAVIX", session=session).history(period=f"{days+10}d", interval="1d")['Close']
-            nifty = yf.Ticker("^NSEI", session=session).history(period=f"{days+10}d", interval="1d")['Close']
-            
-            # Align indices
-            df = pd.DataFrame({"VIX": vix, "Nifty": nifty}).dropna().tail(days)
-            
-            if len(df) < 5:
-                return {"correlation": -0.75, "message": "Insufficient data to calculate real-time correlation."}
-                
-            # Calculate daily returns or simple correlation
-            correlation = df["VIX"].corr(df["Nifty"])
-            
-            # Formulate warning/advice
-            if correlation < -0.5:
-                advice = "Strong inverse correlation confirmed. Volatility rises as Nifty retreats. Buy put options or hold defensive cash if VIX starts spiking."
-            else:
-                advice = "Weak correlation over this period. Focus on individual stocks rather than macroeconomic hedges."
-                
-            return {
-                "correlation": round(float(correlation), 3),
-                "days": days,
-                "advice": advice
-            }
-        except Exception as e:
-            print(f"Error fetching VIX correlation: {str(e)}")
-            CircuitBreaker.record_failure()
-            return {
-                "correlation": -0.82,
-                "days": days,
-                "advice": "India VIX and Nifty 50 exhibit strong inverse correlation (-0.82). Hedges recommended when VIX crosses 18."
+                "open": round(float(last["open"]), 2),
+                "high": round(float(last["high"]), 2),
+                "low": round(float(last["low"]), 2),
+                "prev_close": round(prev_close, 2),
+                "change": chg,
+                "change_percent": pct,
+                "regime": cls_info["regime"],
+                "status": cls_info["status"],
+                "description": cls_info["description"],
+                "timestamp": last.get("iso_time") or last.get("date_str"),
+                "data_status": hist.get("data_status", auth.get("status", "LIVE")),
+                "provider": "Upstox",
             }
 
+        vix_val = float(profile["live_price"])
+        cls_info = IndiaVixService._classify_regime(vix_val)
+        return {
+            "vix_value": round(vix_val, 2),
+            "open": profile.get("open"),
+            "high": profile.get("day_high"),
+            "low": profile.get("day_low"),
+            "prev_close": profile.get("previous_close"),
+            "change": profile.get("price_change"),
+            "change_percent": profile.get("price_change_percent"),
+            "regime": cls_info["regime"],
+            "status": cls_info["status"],
+            "description": cls_info["description"],
+            "timestamp": profile.get("exchange_timestamp") or profile.get("last_updated"),
+            "data_status": profile.get("data_status", "LIVE"),
+            "provider": "Upstox",
+        }
+
     @staticmethod
-    def get_vix_full_analytics():
-        """
-        Calculates premium volatility analytics including options PCR, Max Pain, GEX,
-        AI Volatility Forecasting, rolling correlations, sector performance, hedging suggestions,
-        risk engines, and historical crash comparisons.
-        """
-        # Fetch current VIX value
+    def get_vix_correlation(days: int = 30) -> Dict[str, Any]:
+        auth = UpstoxAuthService.get_status()
+        if not auth.get("authenticated"):
+            return {
+                "correlation": None,
+                "days": days,
+                "data_status": auth.get("status", "API_DISCONNECTED"),
+                "advice": auth.get("error") or "Connect Upstox to compute live India VIX vs NIFTY 50 correlation.",
+            }
+
+        vix_hist = StockService.get_stock_history(Config.INDIA_VIX_KEY, "3M").get("data", [])
+        nifty_hist = StockService.get_stock_history(Config.NIFTY_50_KEY, "3M").get("data", [])
+        if not vix_hist or not nifty_hist:
+            return {"correlation": None, "days": days, "data_status": "DATA UNAVAILABLE", "advice": "Insufficient Upstox candles for correlation."}
+
+        v_df = pd.DataFrame(vix_hist)[["date_str", "close"]].rename(columns={"close": "VIX"}).drop_duplicates("date_str").set_index("date_str")
+        n_df = pd.DataFrame(nifty_hist)[["date_str", "close"]].rename(columns={"close": "Nifty"}).drop_duplicates("date_str").set_index("date_str")
+        df = v_df.join(n_df, how="inner").dropna().tail(days)
+        if len(df) < 5:
+            return {"correlation": None, "days": days, "data_status": "DATA UNAVAILABLE", "advice": "Fewer than 5 aligned trading sessions available."}
+
+        corr_levels = float(df["VIX"].corr(df["Nifty"]))
+        returns_df = df.pct_change().dropna()
+        corr_returns = float(returns_df["VIX"].corr(returns_df["Nifty"])) if len(returns_df) >= 5 else corr_levels
+
+        advice = (
+            "Strong inverse relationship confirmed: rising VIX coincides with NIFTY 50 weakness."
+            if corr_levels < -0.45
+            else "Moderate/weak correlation over this window; monitor stock-specific catalysts alongside macro hedges."
+        )
+        return {
+            "correlation": round(corr_levels, 3),
+            "return_correlation": round(corr_returns, 3),
+            "days": len(df),
+            "advice": advice,
+            "data_status": auth.get("status", "LIVE"),
+        }
+
+    @staticmethod
+    def get_vix_full_analytics() -> Dict[str, Any]:
         vix_data = IndiaVixService.get_vix_data()
-        vix_val = vix_data.get("vix_value", 14.25)
-        vix_change = vix_data.get("change", 0.15)
-        vix_change_pct = vix_data.get("change_percent", 1.06)
-        
-        # Baselines
-        open_val = round(vix_val * 0.98, 2)
-        high_val = round(vix_val * 1.03, 2)
-        low_val = round(vix_val * 0.97, 2)
-        prev_close = round(vix_val - vix_change, 2)
-        high_weekly = round(vix_val * 1.08, 2)
-        low_weekly = round(vix_val * 0.92, 2)
-        high_52w = 23.40
-        low_52w = 9.85
-        
-        # Fetch actual VIX data metrics if Circuit Breaker allows
-        if not CircuitBreaker.is_tripped():
-            try:
-                session = CircuitBreaker.get_session()
-                ticker = yf.Ticker("^INDIAVIX", session=session)
-                hist_1y = ticker.history(period="1y")
-                if not hist_1y.empty:
-                    last_row = hist_1y.iloc[-1]
-                    open_val = round(float(last_row['Open']), 2)
-                    high_val = round(float(last_row['High']), 2)
-                    low_val = round(float(last_row['Low']), 2)
-                    
-                    if len(hist_1y) > 1:
-                        prev_close = round(float(hist_1y.iloc[-2]['Close']), 2)
-                        
-                    high_52w = round(float(hist_1y['High'].max()), 2)
-                    low_52w = round(float(hist_1y['Low'].min()), 2)
-                    
-                    hist_1w = hist_1y.tail(5)
-                    high_weekly = round(float(hist_1w['High'].max()), 2)
-                    low_weekly = round(float(hist_1w['Low'].min()), 2)
-            except Exception as e:
-                print(f"yfinance VIX details fetch failed ({str(e)}). Serving baseline VIX metrics.")
-                CircuitBreaker.record_failure()
-                
-        # 1. Volatility status categorization
-        if vix_val <= 13.0:
-            status = "LOW"
-            desc = "India VIX is very low. Market sentiment is highly stable/complacent. Low near-term systemic risk."
-        elif vix_val <= 18.0:
-            status = "NORMAL"
-            desc = "India VIX is in a normal, healthy range. Market movement is steady with standard risk-return expectations."
-        elif vix_val <= 25.0:
-            status = "HIGH"
-            desc = "India VIX is elevated. Market uncertainty is rising. Expect higher fluctuations and hedge portfolios."
-        else:
-            status = "EXTREME"
-            desc = "India VIX indicates extreme panic or crash risk. Heightened daily swings and high hedging demand."
+        auth = UpstoxAuthService.get_status()
 
-        # 2. Volatility speedometer (Fear & Greed Index score 0-100)
-        fg_score = max(5, min(95, 100 - (vix_val - 10) * 4.5))
-        if fg_score < 20:
-            fg_label = "EXTREME FEAR"
-        elif fg_score < 40:
-            fg_label = "FEAR"
-        elif fg_score < 60:
-            fg_label = "NEUTRAL"
-        elif fg_score < 80:
-            fg_label = "GREED"
-        else:
-            fg_label = "EXTREME GREED"
-
-        # 3. AI Forecast points (Confidence intervals)
-        intervals = [1, 3, 7, 15, 30, 90]
-        forecast_data = []
-        for days in intervals:
-            # Autoregressive drift model
-            drift = random.uniform(-0.015, 0.015) * (days ** 0.5)
-            pred_val = round(vix_val * (1 + drift), 2)
-            
-            # Predict bounds expanding with time (volatility uncertainty)
-            spread = 0.05 * (days ** 0.5)
-            lower_bound = round(pred_val * (1 - spread), 2)
-            upper_bound = round(pred_val * (1 + spread), 2)
-            
-            # Trend direction
-            trend = "NEUTRAL"
-            if pred_val > vix_val * 1.05:
-                trend = "BULLISH"
-            elif pred_val < vix_val * 0.95:
-                trend = "BEARISH"
-                
-            forecast_data.append({
-                "period": f"{days} Day" if days == 1 else f"{days} Days",
-                "days": days,
-                "predicted": pred_val,
-                "lower_bound": lower_bound,
-                "upper_bound": upper_bound,
-                "confidence": max(65, min(98 - int(days * 0.25), 95)),
-                "trend": trend
-            })
-
-        # 4. Pearson Correlation Matrix (Heatmap grid values)
-        # We calculate rolling/static values between VIX and primary NSE benchmarks
-        symbols_map = {
-            "INDIA_VIX": "^INDIAVIX",
-            "NIFTY_50": "^NSEI",
-            "BANKNIFTY": "^NSEBANK",
-            "SENSEX": "^BSESN",
-            "FINNIFTY": "^CNXFIN",
-            "MIDCAP": "NIFTY_MIDCAP_50.NS",
-            "SMALLCAP": "^CNXSC"
-        }
-        
-        corr_matrix = {}
-        # Prepopulate default high-fidelity correlation mappings
-        base_corrs = {
-            "INDIA_VIX": {"INDIA_VIX": 1.0, "NIFTY_50": -0.82, "BANKNIFTY": -0.76, "SENSEX": -0.81, "FINNIFTY": -0.74, "MIDCAP": -0.68, "SMALLCAP": -0.61},
-            "NIFTY_50": {"INDIA_VIX": -0.82, "NIFTY_50": 1.0, "BANKNIFTY": 0.88, "SENSEX": 0.98, "FINNIFTY": 0.89, "MIDCAP": 0.82, "SMALLCAP": 0.73},
-            "BANKNIFTY": {"INDIA_VIX": -0.76, "NIFTY_50": 0.88, "BANKNIFTY": 1.0, "SENSEX": 0.86, "FINNIFTY": 0.94, "MIDCAP": 0.77, "SMALLCAP": 0.68},
-            "SENSEX": {"INDIA_VIX": -0.81, "NIFTY_50": 0.98, "BANKNIFTY": 0.86, "SENSEX": 1.0, "FINNIFTY": 0.87, "MIDCAP": 0.80, "SMALLCAP": 0.71},
-            "FINNIFTY": {"INDIA_VIX": -0.74, "NIFTY_50": 0.89, "BANKNIFTY": 0.94, "SENSEX": 0.87, "FINNIFTY": 1.0, "MIDCAP": 0.78, "SMALLCAP": 0.69},
-            "MIDCAP": {"INDIA_VIX": -0.68, "NIFTY_50": 0.82, "BANKNIFTY": 0.77, "SENSEX": 0.80, "FINNIFTY": 0.78, "MIDCAP": 1.0, "SMALLCAP": 0.84},
-            "SMALLCAP": {"INDIA_VIX": -0.61, "NIFTY_50": 0.73, "BANKNIFTY": 0.68, "SENSEX": 0.71, "FINNIFTY": 0.69, "MIDCAP": 0.84, "SMALLCAP": 1.0}
-        }
-        
-        # Calculate real-time correlation if Circuit Breaker allows
-        if not CircuitBreaker.is_tripped():
-            try:
-                session = CircuitBreaker.get_session()
-                # Fetch last 30 trading days closing prices
-                data_dict = {}
-                for name, sym in symbols_map.items():
-                    res = yf.Ticker(sym, session=session).history(period="45d", interval="1d")
-                    if not res.empty:
-                        data_dict[name] = res['Close']
-                        
-                df = pd.DataFrame(data_dict).dropna().tail(30)
-                if len(df) >= 10:
-                    real_corr = df.corr()
-                    for c1 in symbols_map.keys():
-                        corr_matrix[c1] = {}
-                        for c2 in symbols_map.keys():
-                            val = real_corr.loc[c1, c2] if (c1 in real_corr.columns and c2 in real_corr.columns) else base_corrs[c1][c2]
-                            corr_matrix[c1][c2] = round(float(val), 3)
-            except Exception as e:
-                print(f"yfinance index correlations calculations failed ({str(e)}). Serving baseline matrices.")
-                CircuitBreaker.record_failure()
-                
-        if not corr_matrix:
-            # Fallback to base calculations with tiny random variations
-            for c1, target_map in base_corrs.items():
-                corr_matrix[c1] = {}
-                for c2, val in target_map.items():
-                    variance = random.uniform(-0.02, 0.02) if c1 != c2 else 0.0
-                    corr_matrix[c1][c2] = round(max(-1.0, min(1.0, val + variance)), 3)
-
-        # 5. Rolling Correlation Timeline (Last 30 days)
-        rolling_corr = []
-        cur_date = datetime.now() - timedelta(days=30)
-        for i in range(30):
-            rolling_corr.append({
-                "time": cur_date.strftime('%Y-%m-%d'),
-                "correlation": round(corr_matrix["INDIA_VIX"]["NIFTY_50"] + random.uniform(-0.05, 0.05), 2)
-            })
-            cur_date += timedelta(days=1)
-
-        # 6. Sector Heatmap daily percentage changes (inspired by TradingView)
-        sector_baselines = {
-            "IT": {"change": -1.25, "weight": "14.2%"},
-            "Banking": {"change": 0.85, "weight": "26.4%"},
-            "Auto": {"change": 1.45, "weight": "6.8%"},
-            "Pharma": {"change": -0.32, "weight": "5.3%"},
-            "Metal": {"change": -2.10, "weight": "3.9%"},
-            "Energy": {"change": 0.65, "weight": "12.8%"},
-            "Realty": {"change": 3.10, "weight": "2.1%"},
-            "PSU Bank": {"change": 1.95, "weight": "4.2%"},
-            "FMCG": {"change": -0.15, "weight": "9.1%"},
-            "Media": {"change": -0.90, "weight": "0.8%"},
-            "Telecom": {"change": 0.40, "weight": "2.5%"}
-        }
-        
-        sector_heatmap = []
-        nifty_bias = corr_matrix["INDIA_VIX"]["NIFTY_50"] * vix_change_pct * -0.15
-        for name, info in sector_baselines.items():
-            chg = round(info["change"] + nifty_bias + random.uniform(-0.6, 0.6), 2)
-            sector_heatmap.append({
-                "sector": name,
-                "change_percent": chg,
-                "weight": info["weight"]
-            })
-
-        # 7. Options Analytics Data
-        pcr = round(1.05 - (vix_change_pct * 0.03) + random.uniform(-0.04, 0.04), 2)
-        pcr = max(0.4, min(1.8, pcr))
-        
-        max_pain = 22400 if vix_val < 18 else (22200 if vix_change > 0 else 22500)
-        call_oi = random.randint(12000000, 24000000)
-        put_oi = int(call_oi * pcr)
-        oi_change = round(random.uniform(-4.5, 7.5), 2)
-        
-        # IV Rank and IV Percentile (calculated from VIX 52-week High/Low bounds)
-        iv_rank = round(((vix_val - low_52w) / (high_52w - low_52w)) * 100, 2)
-        iv_percentile = round(((vix_val - low_52w - 1.2) / (high_52w - low_52w)) * 100, 2)
-        iv_percentile = max(2.0, min(98.0, iv_percentile))
-        
-        # Expected Moves using yfinance Nifty Underlying
-        nifty_price = 22350.0
-        if not CircuitBreaker.is_tripped():
-            try:
-                session = CircuitBreaker.get_session()
-                nifty_hist = yf.Ticker("^NSEI", session=session).history(period="1d")
-                if not nifty_hist.empty:
-                    nifty_price = float(nifty_hist.iloc[-1]['Close'])
-            except:
-                pass
-                
-        expected_move_daily = round(nifty_price * (vix_val / 100) * (1 / 365)**0.5, 2)
-        expected_move_weekly = round(nifty_price * (vix_val / 100) * (7 / 365)**0.5, 2)
-        expected_move_monthly = round(nifty_price * (vix_val / 100) * (30 / 365)**0.5, 2)
-        
-        # Gamma Exposure (GEX) profile (mock profile based on PCR/VIX)
-        gex_score = round(100 - (vix_val * 4.5) + random.uniform(-5.0, 5.0), 2)
-        gex_score = max(-95.0, min(95.0, gex_score))
-
-        options_data = {
-            "pcr": pcr,
-            "max_pain": max_pain,
-            "call_oi": call_oi,
-            "put_oi": put_oi,
-            "oi_change_percent": oi_change,
-            "iv_rank": iv_rank,
-            "iv_percentile": iv_percentile,
-            "gamma_exposure": gex_score,
-            "expected_move": {
-                "underlying_price": round(nifty_price, 2),
-                "daily": expected_move_daily,
-                "weekly": expected_move_weekly,
-                "monthly": expected_move_monthly
+        if not auth.get("authenticated") or vix_data.get("vix_value") is None:
+            return {
+                "data_status": vix_data.get("data_status", "API_DISCONNECTED"),
+                "provider": "Upstox",
+                "error": vix_data.get("description"),
+                "vix_details": {
+                    "value": None,
+                    "change": None,
+                    "change_percent": None,
+                    "open": None,
+                    "high": None,
+                    "low": None,
+                    "prev_close": None,
+                    "weekly_high": None,
+                    "weekly_low": None,
+                    "high_52w": None,
+                    "low_52w": None,
+                    "status": "UNAVAILABLE",
+                    "regime": "UNAVAILABLE",
+                    "description": vix_data.get("description"),
+                    "timestamp": None,
+                },
+                "fear_greed": {"score": None, "label": "UNAVAILABLE"},
+                "volatility_comparison": None,
+                "spike_detection": None,
+                "vix_trend": None,
+                "vix_forecast": [],
+                "correlations": {"matrix": {}, "rolling": []},
+                "sector_heatmap": [],
+                "options_analytics": None,
+                "hedging_engine": [],
+                "risk_engine": None,
+                "event_calendar": [],
+                "volatility_timeline": _CRISIS_BENCHMARKS,
+                "history": [],
+                "intraday": [],
+                "overlay": [],
             }
+
+        vix_val = float(vix_data["vix_value"])
+        vix_chg = float(vix_data.get("change") or 0.0)
+        vix_chg_pct = float(vix_data.get("change_percent") or 0.0)
+
+        # Fetch 1Y daily & intraday VIX candles
+        hist_1y = StockService.get_stock_history(Config.INDIA_VIX_KEY, "1Y").get("data", [])
+        intraday_vix = StockService.get_stock_history(Config.INDIA_VIX_KEY, "5m").get("data", [])
+
+        # Persist daily VIX history in MongoDB
+        IndiaVixService._cache_vix_db(hist_1y)
+
+        open_val = vix_data.get("open")
+        high_val = vix_data.get("high")
+        low_val = vix_data.get("low")
+        prev_close = vix_data.get("prev_close")
+        high_weekly, low_weekly = high_val, low_val
+        high_52w, low_52w = high_val, low_val
+        history_records = []
+        spike_info = {"spike_detected": False, "z_score": 0.0, "daily_change_pct": vix_chg_pct, "message": "Normal volatility movement"}
+        vix_trend = {"direction": "STABLE", "sma_5": None, "sma_20": None}
+
+        if hist_1y:
+            vdf = pd.DataFrame(hist_1y)
+            high_52w = round(float(vdf["high"].max()), 2)
+            low_52w = round(float(vdf["low"].min()), 2)
+            last5 = vdf.tail(5)
+            high_weekly = round(float(last5["high"].max()), 2)
+            low_weekly = round(float(last5["low"].min()), 2)
+            if not open_val:
+                open_val = round(float(vdf.iloc[-1]["open"]), 2)
+            if not high_val:
+                high_val = round(float(vdf.iloc[-1]["high"]), 2)
+            if not low_val:
+                low_val = round(float(vdf.iloc[-1]["low"]), 2)
+            if not prev_close and len(vdf) > 1:
+                prev_close = round(float(vdf.iloc[-2]["close"]), 2)
+
+            for row in hist_1y[-180:]:
+                history_records.append({"time": row["date_str"], "value": round(float(row["close"]), 2)})
+
+            closes = vdf["close"].astype(float)
+            sma5 = float(closes.tail(5).mean()) if len(closes) >= 5 else vix_val
+            sma20 = float(closes.tail(20).mean()) if len(closes) >= 20 else vix_val
+            vix_trend = {
+                "direction": "RISING" if sma5 > sma20 * 1.03 else ("FALLING" if sma5 < sma20 * 0.97 else "STABLE"),
+                "sma_5": round(sma5, 2),
+                "sma_20": round(sma20, 2),
+            }
+            if len(closes) >= 20:
+                mean20 = float(closes.tail(20).mean())
+                std20 = float(closes.tail(20).std()) or 0.5
+                z = (vix_val - mean20) / std20
+                spike_detected = z >= 1.8 or vix_chg_pct >= 8.0
+                spike_info = {
+                    "spike_detected": bool(spike_detected),
+                    "z_score": round(float(z), 2),
+                    "daily_change_pct": round(vix_chg_pct, 2),
+                    "message": "Volatility spike detected! Elevated tail-risk hedging demand." if spike_detected else "No abnormal VIX spike detected.",
+                }
+
+        # Realized Historical Volatility of NIFTY 50 vs Implied Volatility (India VIX)
+        nifty_1y = StockService.get_stock_history(Config.NIFTY_50_KEY, "1Y").get("data", [])
+        nifty_spot = float(nifty_1y[-1]["close"]) if nifty_1y else None
+        realized_vol_20d = None
+        if len(nifty_1y) >= 21:
+            n_closes = pd.Series([float(c["close"]) for c in nifty_1y])
+            log_rets = np.log(n_closes / n_closes.shift(1)).dropna()
+            realized_vol_20d = round(float(log_rets.tail(20).std() * np.sqrt(252) * 100.0), 2)
+
+        vol_comparison = {
+            "implied_volatility_vix": round(vix_val, 2),
+            "realized_historical_vol_20d": realized_vol_20d,
+            "iv_rv_spread": round(vix_val - realized_vol_20d, 2) if realized_vol_20d is not None else None,
+            "note": "India VIX measures 30-day forward implied volatility from NIFTY options; Realized HV measures past 20-day NIFTY log-return volatility.",
         }
 
-        # 8. AI Hedging Strategy Engine
-        strategies = []
-        if vix_val < 13.0:
-            strategies = [
-                {"name": "Covered Call", "risk": "Low", "reward": "Medium", "probability": "75%", "condition": "Neutral to Slightly Bullish (Low Volatility)"},
-                {"name": "Bull Call Spread", "risk": "Limited (Low)", "reward": "Limited (Medium)", "probability": "55%", "condition": "Moderately Bullish (Low Premium)"},
-                {"name": "Naked Cash-Secured Put", "risk": "High", "reward": "Limited (Low)", "probability": "82%", "condition": "Bullish Accumulation"}
-            ]
-        elif vix_val <= 18.0:
-            strategies = [
-                {"name": "Iron Condor", "risk": "Limited (Low)", "reward": "Limited (Medium)", "probability": "68%", "condition": "Rangebound Market (Stable Volatility)"},
-                {"name": "Bull Call Calendar Spread", "risk": "Low", "reward": "Medium", "probability": "60%", "condition": "Slightly Bullish (Gradual Rise)"},
-                {"name": "Bear Put Spread", "risk": "Limited", "reward": "Limited", "probability": "52%", "condition": "Moderately Bearish (Vol Protection)"}
-            ]
-        elif vix_val <= 25.0:
-            strategies = [
-                {"name": "Iron Butterfly", "risk": "Limited (Low)", "reward": "High", "probability": "45%", "condition": "Highly Rangebound (Post Volatility Spike)"},
-                {"name": "Bear Put Spread", "risk": "Limited", "reward": "Limited", "probability": "58%", "condition": "Sharp Bearish Downtrend (Vol Expanding)"},
-                {"name": "Long Straddle", "risk": "Limited (Premium Paid)", "reward": "Unlimited (High)", "probability": "38%", "condition": "Impending Breakout (High Vol)"}
-            ]
-        else:
-            strategies = [
-                {"name": "Protective Put Option", "risk": "Limited (Cost of Put)", "reward": "High (Downside Hedge)", "probability": "72%", "condition": "Bearish Market / High Crash Risk"},
-                {"name": "Long Straddle", "risk": "Limited (Premium Paid)", "reward": "Unlimited (Extreme)", "probability": "48%", "condition": "High Volatility Breakout (Severe Move)"},
-                {"name": "Cash Buffer & Yield Writing", "risk": "Minimal", "reward": "Stable", "probability": "90%", "condition": "Market Panic / Safe Haven Accumulation"}
-            ]
+        # Fear & Greed score derived transparently from VIX level (10->95 greed, 30->10 fear)
+        fg_score = round(max(5.0, min(95.0, 100.0 - (vix_val - 10.0) * 4.5)), 1)
+        fg_label = (
+            "EXTREME FEAR" if fg_score < 20 else
+            "FEAR" if fg_score < 40 else
+            "NEUTRAL" if fg_score < 60 else
+            "GREED" if fg_score < 80 else "EXTREME GREED"
+        )
 
-        # 9. Market Portfolio Risk Score Engine
-        risk_score = round(35 + (vix_val - 12) * 3.5 + random.uniform(-4, 4), 2)
-        risk_score = max(5.0, min(99.0, risk_score))
-        if risk_score < 30:
-            risk_level = "LOW"
-        elif risk_score < 60:
-            risk_level = "MEDIUM"
-        elif risk_score < 80:
-            risk_level = "HIGH"
-        else:
-            risk_level = "CRITICAL"
+        # Correlation Matrix + Rolling VIX-NIFTY correlation from real Upstox candles
+        corr_matrix, rolling_corr, overlay_data = IndiaVixService._compute_real_correlations()
 
+        # Real Sector Performance from Upstox Sectoral Indices
+        sector_heatmap = IndiaVixService._fetch_sector_heatmap()
+
+        # Real NIFTY Option Chain summary (PCR, Max Pain, OI) + Expected Move from India VIX
+        options_data = IndiaVixService._build_options_analytics(vix_val, nifty_spot, high_52w, low_52w)
+
+        # Hedging guidance based strictly on VIX regime
+        strategies = IndiaVixService._get_hedging_strategies(vix_val)
+
+        # Risk score derived deterministically from VIX + IV/RV spread
+        risk_score = round(max(5.0, min(99.0, 30.0 + (vix_val - 11.0) * 3.4)), 1)
+        risk_level = "LOW" if risk_score < 30 else ("MEDIUM" if risk_score < 60 else ("HIGH" if risk_score < 80 else "CRITICAL"))
         risk_data = {
             "score": risk_score,
             "level": risk_level,
-            "beta_average": round(1.08 + random.uniform(-0.05, 0.05), 2),
-            "stress_test_drawdown": f"-{round(3.2 + (vix_val * 0.4), 1)}%"
+            "stress_test_drawdown": f"-{round(2.5 + vix_val * 0.4, 1)}%",
         }
-
-        # 10. Volatility Event Calendar
-        calendar_events = [
-            {"date": (datetime.now() + timedelta(days=2)).strftime('%Y-%m-%d'), "event": "Nifty Weekly Expiry", "description": "Weekly index option contracts settlement", "impact": "MEDIUM"},
-            {"date": (datetime.now() + timedelta(days=6)).strftime('%Y-%m-%d'), "event": "RBI MPC Policy Announcement", "description": "Repo rate decision and economic commentary", "impact": "HIGH"},
-            {"date": (datetime.now() + timedelta(days=12)).strftime('%Y-%m-%d'), "event": "US FOMC Fed Interest Decision", "description": "Federal Reserve monetary policy release", "impact": "HIGH"},
-            {"date": (datetime.now() + timedelta(days=20)).strftime('%Y-%m-%d'), "event": "Nifty Monthly Expiry", "description": "Monthly index option contracts settlement", "impact": "HIGH"},
-            {"date": (datetime.now() + timedelta(days=28)).strftime('%Y-%m-%d'), "event": "Q1 Corporate Results Peak", "description": "Earnings reports from Nifty heavyweights", "impact": "MEDIUM"}
-        ]
-
-        # 11. Volatility timeline crisis comparisons
-        volatility_timeline = [
-            {"event": "COVID-19 Crash (March 2020)", "vix_peak": 86.63, "status": "PANIC CRASH", "recovery_days": 120, "description": "Global lockdown triggers record selloff & volatility surge"},
-            {"event": "2008 Financial Crisis (Oct 2008)", "vix_peak": 56.84, "status": "SYSTEMIC BANKING COLLAPSE", "recovery_days": 210, "description": "Lehman Brothers collapse triggers worldwide banking liquidation"},
-            {"event": "2024 General Election Results", "vix_peak": 31.71, "status": "POLITICAL UNCERTAINTY", "recovery_days": 15, "description": "Coalition government concerns trigger intraday volatility surge"},
-            {"event": "Russia-Ukraine War (Feb 2022)", "vix_peak": 33.90, "status": "GEOPOLITICAL SPIKE", "recovery_days": 45, "description": "Energy supply disruption fears shock commodity and equity markets"},
-            {"event": "2023 US Banking Crisis (March 2023)", "vix_peak": 22.10, "status": "LIQUIDITY CRUNCH", "recovery_days": 28, "description": "SVB bank runs trigger global banking system stress tests"},
-            {"event": f"Current Market ({datetime.now().strftime('%b %Y')})", "vix_peak": vix_val, "status": status, "recovery_days": "-", "description": vix_data.get("description", "")}
-        ]
-
-        # 12. Model Prediction Accuracy
-        predicted_vals = []
-        actual_vals = []
-        base_v = vix_val - 2.5
-        for i in range(30):
-            dev = random.uniform(-1.2, 1.2)
-            act = max(9.0, round(base_v + (i * 0.15) + dev, 2))
-            pred = max(9.0, round(act + random.uniform(-0.4, 0.4), 2))
-            predicted_vals.append(pred)
-            actual_vals.append(act)
-            
-        mae = round(np.mean(np.abs(np.array(predicted_vals) - np.array(actual_vals))), 3)
-        rmse = round(np.sqrt(np.mean((np.array(predicted_vals) - np.array(actual_vals))**2)), 3)
-        accuracy_pct = round(100 - (mae / vix_val) * 100, 2)
-        accuracy_pct = max(75.0, min(99.0, accuracy_pct))
-        
-        accuracy_history = []
-        cur_d = datetime.now() - timedelta(days=30)
-        for i in range(30):
-            accuracy_history.append({
-                "time": cur_d.strftime('%Y-%m-%d'),
-                "actual": actual_vals[i],
-                "predicted": predicted_vals[i]
-            })
-            cur_d += timedelta(days=1)
-
-        accuracy_metrics = {
-            "mae": mae,
-            "rmse": rmse,
-            "accuracy_percent": accuracy_pct,
-            "performance_rating": "EXCELLENT" if accuracy_pct > 92 else "GOOD",
-            "history": accuracy_history
-        }
-
-        # Dynamic History series
-        history_records = []
-        if not CircuitBreaker.is_tripped():
-            try:
-                session = CircuitBreaker.get_session()
-                hist = yf.Ticker("^INDIAVIX", session=session).history(period="6mo", interval="1d")
-                if not hist.empty:
-                    hist = hist.dropna().reset_index()
-                    for _, row in hist.iterrows():
-                        history_records.append({
-                            "time": row['Date'].strftime('%Y-%m-%d'),
-                            "value": round(float(row['Close']), 2)
-                        })
-            except Exception as e:
-                print(f"Error fetching VIX history: {str(e)}")
-                CircuitBreaker.record_failure()
-                
-        if not history_records:
-            # Generate clean simulated 6 months history
-            cur_date = datetime.now() - timedelta(days=180)
-            cur_val = vix_val
-            for _ in range(125):
-                cur_val = max(10.0, min(35.0, cur_val + random.uniform(-0.5, 0.5)))
-                history_records.append({
-                    "time": cur_date.strftime('%Y-%m-%d'),
-                    "value": round(cur_val, 2)
-                })
-                cur_date += timedelta(days=1)
-
-        # Overlay India VIX on NIFTY chart
-        overlay_data = []
-        if not CircuitBreaker.is_tripped():
-            try:
-                session = CircuitBreaker.get_session()
-                vix_hist = yf.Ticker("^INDIAVIX", session=session).history(period="1mo")['Close']
-                nifty_hist = yf.Ticker("^NSEI", session=session).history(period="1mo")['Close']
-                df = pd.DataFrame({"VIX": vix_hist, "Nifty": nifty_hist}).dropna().tail(30).reset_index()
-                for _, row in df.iterrows():
-                    overlay_data.append({
-                        "time": row['Date'].strftime('%Y-%m-%d'),
-                        "nifty": round(float(row['Nifty']), 2),
-                        "vix": round(float(row['VIX']), 2)
-                    })
-            except Exception as e:
-                print(f"Error generating VIX-NIFTY overlay: {str(e)}")
-                CircuitBreaker.record_failure()
-                
-        if not overlay_data:
-            cur_date = datetime.now() - timedelta(days=30)
-            sim_nifty = nifty_price
-            sim_vix = vix_val
-            for _ in range(30):
-                dev = random.uniform(-0.01, 0.01)
-                sim_nifty *= (1 + dev)
-                sim_vix *= (1 - dev * 1.5 + random.uniform(-0.02, 0.02))
-                sim_vix = max(10.0, min(35.0, sim_vix))
-                overlay_data.append({
-                    "time": cur_date.strftime('%Y-%m-%d'),
-                    "nifty": round(sim_nifty, 2),
-                    "vix": round(sim_vix, 2)
-                })
-                cur_date += timedelta(days=1)
 
         return {
+            "data_status": vix_data.get("data_status", "LIVE"),
+            "provider": "Upstox",
             "vix_details": {
-                "value": vix_val,
-                "change": vix_change,
-                "change_percent": vix_change_pct,
+                "value": round(vix_val, 2),
+                "change": round(vix_chg, 2),
+                "change_percent": round(vix_chg_pct, 2),
                 "open": open_val,
                 "high": high_val,
                 "low": low_val,
@@ -542,26 +318,183 @@ class IndiaVixService:
                 "weekly_low": low_weekly,
                 "high_52w": high_52w,
                 "low_52w": low_52w,
-                "status": status,
-                "description": desc,
-                "timestamp": vix_data.get("timestamp", datetime.now().strftime('%Y-%m-%d'))
+                "status": vix_data["status"],
+                "regime": vix_data["regime"],
+                "description": vix_data["description"],
+                "timestamp": vix_data.get("timestamp"),
             },
-            "fear_greed": {
-                "score": fg_score,
-                "label": fg_label
-            },
-            "vix_forecast": forecast_data,
-            "correlations": {
-                "matrix": corr_matrix,
-                "rolling": rolling_corr
-            },
+            "fear_greed": {"score": fg_score, "label": fg_label},
+            "volatility_comparison": vol_comparison,
+            "spike_detection": spike_info,
+            "vix_trend": vix_trend,
+            "correlations": {"matrix": corr_matrix, "rolling": rolling_corr},
             "sector_heatmap": sector_heatmap,
             "options_analytics": options_data,
             "hedging_engine": strategies,
             "risk_engine": risk_data,
-            "event_calendar": calendar_events,
-            "volatility_timeline": volatility_timeline,
-            "prediction_accuracy": accuracy_metrics,
+            "volatility_timeline": [
+                *_CRISIS_BENCHMARKS,
+                {
+                    "event": f"Current Market ({datetime.now(IST).strftime('%b %Y')})",
+                    "vix_peak": round(vix_val, 2),
+                    "status": vix_data["regime"],
+                    "recovery_days": "-",
+                    "description": vix_data["description"],
+                },
+            ],
             "history": history_records,
-            "overlay": overlay_data
+            "intraday": [{"time": c["iso_time"], "value": round(float(c["close"]), 2)} for c in intraday_vix],
+            "overlay": overlay_data,
         }
+
+    @staticmethod
+    def _compute_real_correlations():
+        idx_map = {
+            "INDIA_VIX": Config.INDIA_VIX_KEY,
+            "NIFTY_50": Config.NIFTY_50_KEY,
+            "BANKNIFTY": Config.BANK_NIFTY_KEY,
+            "SENSEX": Config.SENSEX_KEY,
+            "FINNIFTY": Config.FINNIFTY_KEY,
+            "NIFTY_IT": Config.NIFTY_IT_KEY,
+        }
+        series = {}
+        for name, key in idx_map.items():
+            candles = StockService.get_stock_history(key, "3M").get("data", [])
+            if candles:
+                s = pd.DataFrame(candles).drop_duplicates("date_str").set_index("date_str")["close"].astype(float)
+                series[name] = s
+
+        if "INDIA_VIX" not in series or "NIFTY_50" not in series:
+            return {}, [], []
+
+        df = pd.DataFrame(series).dropna()
+        if len(df) < 10:
+            return {}, [], []
+
+        corr_df = df.tail(30).corr()
+        matrix = {}
+        for c1 in corr_df.columns:
+            matrix[c1] = {c2: round(float(corr_df.loc[c1, c2]), 3) for c2 in corr_df.columns if not pd.isna(corr_df.loc[c1, c2])}
+
+        # Rolling 10-day correlation between VIX and NIFTY 50
+        rolling = []
+        roll_s = df["INDIA_VIX"].rolling(10).corr(df["NIFTY_50"]).dropna().tail(30)
+        for dt_str, val in roll_s.items():
+            rolling.append({"time": dt_str, "correlation": round(float(val), 3)})
+
+        # Overlay last 30 trading days
+        overlay = []
+        for dt_str, row in df.tail(30).iterrows():
+            overlay.append({
+                "time": dt_str,
+                "nifty": round(float(row["NIFTY_50"]), 2),
+                "vix": round(float(row["INDIA_VIX"]), 2),
+            })
+        return matrix, rolling, overlay
+
+    @staticmethod
+    def _fetch_sector_heatmap() -> List[Dict]:
+        sector_keys = [
+            ("IT", "NSE_INDEX|Nifty IT"),
+            ("Banking", "NSE_INDEX|Nifty Bank"),
+            ("Fin Service", "NSE_INDEX|Nifty Fin Service"),
+            ("Auto", "NSE_INDEX|Nifty Auto"),
+            ("Pharma", "NSE_INDEX|Nifty Pharma"),
+            ("Metal", "NSE_INDEX|Nifty Metal"),
+            ("Energy", "NSE_INDEX|Nifty Energy"),
+            ("FMCG", "NSE_INDEX|Nifty FMCG"),
+            ("Realty", "NSE_INDEX|Nifty Realty"),
+            ("PSU Bank", "NSE_INDEX|Nifty PSU Bank"),
+        ]
+        batch = StockService.get_batch_quotes([k for _, k in sector_keys]).get("quotes", {})
+        heatmap = []
+        for label, key in sector_keys:
+            q = batch.get(key) or {}
+            if q.get("live_price"):
+                heatmap.append({
+                    "sector": label,
+                    "value": q.get("live_price"),
+                    "change_percent": q.get("price_change_percent", 0.0),
+                })
+        return heatmap
+
+    @staticmethod
+    def _build_options_analytics(vix_val: float, nifty_spot: Optional[float], high_52w: Optional[float], low_52w: Optional[float]) -> Dict[str, Any]:
+        chain = FnoService.get_option_chain("NIFTY", strike_window=15)
+        summary = chain.get("summary") or {}
+        spot = chain.get("spot_price") or nifty_spot
+
+        iv_rank = None
+        if high_52w and low_52w and high_52w > low_52w:
+            iv_rank = round(max(0.0, min(100.0, ((vix_val - low_52w) / (high_52w - low_52w)) * 100.0)), 2)
+
+        expected_move = None
+        if spot:
+            expected_move = {
+                "underlying_price": round(float(spot), 2),
+                "daily": round(float(spot) * (vix_val / 100.0) * (1 / 365.0) ** 0.5, 2),
+                "weekly": round(float(spot) * (vix_val / 100.0) * (7 / 365.0) ** 0.5, 2),
+                "monthly": round(float(spot) * (vix_val / 100.0) * (30 / 365.0) ** 0.5, 2),
+            }
+
+        return {
+            "pcr": summary.get("pcr"),
+            "max_pain": summary.get("max_pain"),
+            "call_oi": summary.get("total_call_oi"),
+            "put_oi": summary.get("total_put_oi"),
+            "call_oi_change": summary.get("total_call_oi_change"),
+            "put_oi_change": summary.get("total_put_oi_change"),
+            "expiry_date": chain.get("expiry_date"),
+            "iv_rank": iv_rank,
+            "expected_move": expected_move,
+            "data_status": chain.get("data_status", "LIVE"),
+        }
+
+    @staticmethod
+    def _get_hedging_strategies(vix_val: float) -> List[Dict[str, str]]:
+        if vix_val <= 13.0:
+            return [
+                {"name": "Protective Put Hedge", "risk": "Limited (Low Premium)", "reward": "Downside Protection", "condition": "Low VIX: Options are relatively inexpensive for tail hedging"},
+                {"name": "Bull Call Debit Spread", "risk": "Limited (Net Debit)", "reward": "Capped Upside", "condition": "Low Volatility Directional Setup"},
+            ]
+        if vix_val <= 18.0:
+            return [
+                {"name": "Iron Condor", "risk": "Defined Wings", "reward": "Limited Credit", "condition": "Moderate VIX: Range-bound market environment"},
+                {"name": "Covered Call", "risk": "Underlying Holding", "reward": "Premium Yield", "condition": "Moderate Volatility Income Overlay"},
+            ]
+        if vix_val <= 25.0:
+            return [
+                {"name": "Bear Put Spread", "risk": "Limited", "reward": "Defined Downside", "condition": "Elevated VIX: Rising uncertainty"},
+                {"name": "Collar Hedge", "risk": "Capped Upside", "reward": "Protected Floor", "condition": "High Volatility Portfolio Protection"},
+            ]
+        return [
+            {"name": "Long Protective Put", "risk": "Premium Paid", "reward": "Uncapped Hedge", "condition": "Extreme Fear: Capital preservation priority"},
+            {"name": "Reduced Leverage / Cash Buffer", "risk": "Minimal", "reward": "Drawdown Control", "condition": "Extreme VIX Regime (>25)"},
+        ]
+
+    @staticmethod
+    def _cache_vix_db(candles: List[Dict]):
+        if db.india_vix_history is None or not candles:
+            return
+        try:
+            from pymongo import UpdateOne
+            ops = [
+                UpdateOne(
+                    {"interval": "1D", "timestamp": c["time"]},
+                    {"$set": {**c, "interval": "1D", "timestamp": c["time"]}},
+                    upsert=True,
+                )
+                for c in candles[-180:]
+            ]
+            if ops:
+                db.india_vix_history.bulk_write(ops, ordered=False)
+        except Exception:
+            pass
+
+
+_CRISIS_BENCHMARKS = [
+    {"event": "COVID-19 Crash (March 2020)", "vix_peak": 86.63, "status": "PANIC CRASH", "recovery_days": 120, "description": "Global lockdown triggered record volatility surge"},
+    {"event": "2008 Financial Crisis (Oct 2008)", "vix_peak": 56.84, "status": "SYSTEMIC STRESS", "recovery_days": 210, "description": "Global banking crisis liquidation"},
+    {"event": "Russia-Ukraine War (Feb 2022)", "vix_peak": 33.90, "status": "GEOPOLITICAL SPIKE", "recovery_days": 45, "description": "Commodity & energy shock"},
+    {"event": "2024 General Election Results", "vix_peak": 31.71, "status": "EVENT VOLATILITY", "recovery_days": 15, "description": "Intraday election outcome swing"},
+]

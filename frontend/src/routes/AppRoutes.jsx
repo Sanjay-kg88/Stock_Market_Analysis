@@ -16,6 +16,7 @@ import Prediction from '../pages/Prediction/Prediction';
 import News from '../pages/News/News';
 import AIAssistant from '../pages/AIAssistant/AIAssistant';
 import Profile from '../pages/Profile/Profile';
+import FuturesOptions from '../pages/FnO/FuturesOptions';
 
 const AppRoutes = () => {
   return (
@@ -41,6 +42,16 @@ const AppRoutes = () => {
           <ProtectedRoute>
             <Layout>
               <Stocks />
+            </Layout>
+          </ProtectedRoute>
+        } 
+      />
+      <Route 
+        path="/fno" 
+        element={
+          <ProtectedRoute>
+            <Layout>
+              <FuturesOptions />
             </Layout>
           </ProtectedRoute>
         } 

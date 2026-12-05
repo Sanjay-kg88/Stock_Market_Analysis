@@ -154,6 +154,13 @@ const Portfolio = () => {
         </div>
       )}
 
+      {summary?.data_note && (
+        <div className="rounded-lg bg-brand-warning/10 border border-brand-warning/40 p-3 text-xs text-brand-warning flex items-start gap-2">
+          <span className="shrink-0 mt-0.5">⚠</span>
+          <span>{summary.data_note}</span>
+        </div>
+      )}
+
       {summary && (
         <>
           {/* Key Metrics */}
@@ -169,13 +176,13 @@ const Portfolio = () => {
             <div className="rounded-xl border border-brand-border bg-brand-surface p-4">
               <span className="text-[10px] text-brand-muted uppercase font-bold">Absolute Return</span>
               <p className={`text-lg font-bold mt-1 ${summary.total_profit >= 0 ? 'text-brand-success' : 'text-brand-danger'}`}>
-                ₹{summary.total_profit?.toLocaleString()}
+                {summary.total_profit >= 0 ? '+' : ''}₹{Math.abs(summary.total_profit ?? 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}
               </p>
             </div>
             <div className="rounded-xl border border-brand-border bg-brand-surface p-4">
               <span className="text-[10px] text-brand-muted uppercase font-bold">Today's P&L</span>
               <p className={`text-lg font-bold mt-1 ${summary.today_profit >= 0 ? 'text-brand-success' : 'text-brand-danger'}`}>
-                ₹{summary.today_profit?.toLocaleString()}
+                {summary.today_profit >= 0 ? '+' : ''}₹{Math.abs(summary.today_profit ?? 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}
               </p>
             </div>
             <div className="rounded-xl border border-brand-border bg-brand-surface p-4">
@@ -341,7 +348,7 @@ const Portfolio = () => {
                       <th className="py-3 px-2">Ticker</th>
                       <th className="py-3 px-2">Shares</th>
                       <th className="py-3 px-2">Avg Buy</th>
-                      <th className="py-3 px-2">Live Price</th>
+                      <th className="py-3 px-2">Price / Source</th>
                       <th className="py-3 px-2">Invested</th>
                       <th className="py-3 px-2">Current Value</th>
                       <th className="py-3 px-2">Net Return</th>
@@ -359,12 +366,19 @@ const Portfolio = () => {
                           {h.symbol}
                         </td>
                         <td className="py-3.5 px-2 text-white">{h.shares}</td>
-                        <td className="py-3.5 px-2 text-white">₹{h.avg_buy_price}</td>
-                        <td className="py-3.5 px-2 text-white">₹{h.current_price}</td>
-                        <td className="py-3.5 px-2 text-white">₹{h.total_cost?.toLocaleString()}</td>
-                        <td className="py-3.5 px-2 text-white">₹{h.current_value?.toLocaleString()}</td>
+                        <td className="py-3.5 px-2 text-white">₹{h.avg_buy_price?.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+                        <td className="py-3.5 px-2">
+                          <div className="text-white font-medium">₹{h.current_price?.toLocaleString('en-IN', {minimumFractionDigits: 2})}</div>
+                          <span className={`text-[9px] font-bold px-1 py-0.5 rounded ${
+                            h.price_source === 'Live' ? 'text-brand-success bg-brand-success/10' :
+                            h.price_source === 'Delayed' ? 'text-brand-warning bg-brand-warning/10' :
+                            'text-brand-danger bg-brand-danger/10'
+                          }`}>{h.price_source || 'Unknown'}</span>
+                        </td>
+                        <td className="py-3.5 px-2 text-white">₹{h.total_cost?.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+                        <td className="py-3.5 px-2 text-white">₹{h.current_value?.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
                         <td className={`py-3.5 px-2 font-semibold ${h.profit >= 0 ? 'text-brand-success' : 'text-brand-danger'}`}>
-                          ₹{h.profit >= 0 ? '+' : ''}{h.profit?.toLocaleString()}
+                          {h.profit >= 0 ? '+' : ''}₹{Math.abs(h.profit ?? 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}
                         </td>
                         <td className={`py-3.5 px-2 font-bold ${h.roi_percent >= 0 ? 'text-brand-success' : 'text-brand-danger'}`}>
                           {h.roi_percent >= 0 ? '+' : ''}{h.roi_percent?.toFixed(2)}%
@@ -419,12 +433,13 @@ const Portfolio = () => {
                 <label className="block text-[10px] font-semibold text-brand-muted mb-1 uppercase">Ticker Symbol</label>
                 <input
                   type="text"
-                  placeholder="e.g. INFY.NS, AAPL"
+                  placeholder="e.g. INFY.NS, RELIANCE.NS, TATAMOTORS.NS"
                   value={symbolField}
                   onChange={(e) => setSymbolField(e.target.value.toUpperCase())}
                   className="w-full rounded bg-brand-bg border border-brand-border px-3 py-2 text-xs text-brand-text outline-none focus:border-brand-primary"
                   required
                 />
+                <p className="text-[9px] text-brand-muted mt-1">Use full NSE ticker with <code className="text-brand-primary">.NS</code> suffix for live prices (e.g. INFY.NS).</p>
               </div>
 
               <div>

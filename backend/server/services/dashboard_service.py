@@ -1,238 +1,214 @@
-import yfinance as yf
-import pandas as pd
-import random
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List
 from backend.server.services.india_vix_service import IndiaVixService
+from backend.server.services.indicator_service import IndicatorService
 from backend.server.services.news_service import NewsService
-from backend.server.services.sentiment_service import SentimentService
 from backend.server.services.stock_service import StockService
-from backend.server.utils.circuit_breaker import CircuitBreaker
+from backend.server.services.upstox_auth_service import UpstoxAuthService
+from backend.server.services.upstox_ws_service import UpstoxWebSocketService
+from backend.server.utils.config import Config
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+MAJOR_INDEX_KEYS = {
+    "NIFTY_50": {"key": Config.NIFTY_50_KEY, "label": "Nifty 50"},
+    "BANK_NIFTY": {"key": Config.BANK_NIFTY_KEY, "label": "Bank Nifty"},
+    "SENSEX": {"key": Config.SENSEX_KEY, "label": "Sensex"},
+    "FIN_NIFTY": {"key": Config.FINNIFTY_KEY, "label": "Fin Nifty"},
+    "NIFTY_IT": {"key": Config.NIFTY_IT_KEY, "label": "Nifty IT"},
+    "MIDCAP": {"key": Config.NIFTY_MIDCAP_KEY, "label": "Midcap 50"},
+    "SMALLCAP": {"key": Config.NIFTY_SMALLCAP_KEY, "label": "Smallcap 100"},
+    "INDIA_VIX": {"key": Config.INDIA_VIX_KEY, "label": "India VIX"},
+    "NIFTY_AUTO": {"key": "NSE_INDEX|Nifty Auto", "label": "Nifty Auto"},
+    "NIFTY_PHARMA": {"key": "NSE_INDEX|Nifty Pharma", "label": "Nifty Pharma"},
+    "NIFTY_METAL": {"key": "NSE_INDEX|Nifty Metal", "label": "Nifty Metal"},
+    "NIFTY_ENERGY": {"key": "NSE_INDEX|Nifty Energy", "label": "Nifty Energy"},
+}
+
+FLAGSHIP_STOCKS = [
+    "RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS", "ICICIBANK.NS",
+    "SBIN.NS", "BHARTIARTL.NS", "ITC.NS", "TATAMOTORS.NS", "WIPRO.NS",
+    "HCLTECH.NS", "AXISBANK.NS", "KOTAKBANK.NS", "LT.NS", "MARUTI.NS",
+    "BAJFINANCE.NS", "SUNPHARMA.NS", "ASIANPAINT.NS", "TITAN.NS", "TATASTEEL.NS",
+]
+
 
 class DashboardService:
     @staticmethod
-    def get_market_overview():
+    def get_market_overview() -> Dict[str, Any]:
         """
-        Fetches live values for 12 key global indexes and assets.
-        Calculates Market Breadth, FII/DII Net Flows, Sector Heatmaps, and aggregations.
+        Live market overview powered strictly by Upstox API & WebSocket V3.
+        Zero dummy/random prices, zero simulated FII/DII numbers.
         """
-        # 1. 12 Key Assets & Indexes Baselines
-        indices_baselines = {
-            "NIFTY_50": {"symbol": "^NSEI", "base": 22350.50},
-            "BANK_NIFTY": {"symbol": "^NSEBANK", "base": 47820.10},
-            "SENSEX": {"symbol": "^BSESN", "base": 73650.30},
-            "FIN_NIFTY": {"symbol": "^CNXFIN", "base": 21250.40},
-            "MIDCAP": {"symbol": "NIFTY_MIDCAP_50.NS", "base": 8720.00},
-            "SMALLCAP": {"symbol": "^CNXSC", "base": 15450.00},
-            "INDIA_VIX": {"symbol": "^INDIAVIX", "base": 14.25},
-            "USD_INR": {"symbol": "USDINR=X", "base": 83.50},
-            "GOLD": {"symbol": "GC=F", "base": 2350.00},
-            "SILVER": {"symbol": "SI=F", "base": 28.50},
-            "BITCOIN": {"symbol": "BTC-USD", "base": 63200.00},
-            "CRUDE_OIL": {"symbol": "CL=F", "base": 82.50}
-        }
-        
-        indices_data = {}
-        for key, info in indices_baselines.items():
-            ticker_symbol = info["symbol"]
-            base_val = info["base"]
-            
-            # Check Circuit Breaker first
-            if CircuitBreaker.is_tripped():
-                dev = random.uniform(-0.012, 0.012)
-                current = base_val * (1 + dev)
-                change = current - base_val
-                pct_change = dev * 100
-                indices_data[key] = {
-                    "name": key.replace("_", " "),
-                    "value": round(current, 2),
-                    "change": round(change, 2),
-                    "change_percent": round(pct_change, 2)
-                }
+        auth = UpstoxAuthService.get_status()
+        ws_status = UpstoxWebSocketService.get_status()
+
+        # 1. Fetch all major Indian indices in one batch
+        idx_keys = [v["key"] for v in MAJOR_INDEX_KEYS.values()]
+        idx_batch = StockService.get_batch_quotes(idx_keys)
+        idx_quotes = idx_batch.get("quotes", {})
+
+        indices_data: Dict[str, Any] = {}
+        for dkey, meta in MAJOR_INDEX_KEYS.items():
+            q = idx_quotes.get(meta["key"]) or {}
+            indices_data[dkey] = {
+                "name": meta["label"],
+                "instrument_key": meta["key"],
+                "value": q.get("live_price"),
+                "open": q.get("open"),
+                "high": q.get("day_high"),
+                "low": q.get("day_low"),
+                "prev_close": q.get("previous_close"),
+                "change": q.get("price_change"),
+                "change_percent": q.get("price_change_percent"),
+                "exchange_timestamp": q.get("exchange_timestamp"),
+                "data_status": q.get("data_status", auth.get("status")),
+                "source": q.get("source", "Upstox"),
+            }
+
+        # 2. Fetch flagship NSE stocks in one batch for Gainers, Losers, Most Active & Breadth
+        stock_batch = StockService.get_batch_quotes(FLAGSHIP_STOCKS)
+        stock_quotes = stock_batch.get("quotes", {})
+
+        stock_changes: List[Dict[str, Any]] = []
+        advances = 0
+        declines = 0
+        unchanged = 0
+        for sym in FLAGSHIP_STOCKS:
+            q = stock_quotes.get(sym) or {}
+            ltp = q.get("live_price")
+            if ltp is None or ltp <= 0:
                 continue
-                
-            try:
-                session = CircuitBreaker.get_session()
-                ticker = yf.Ticker(ticker_symbol, session=session)
-                hist = ticker.history(period="2d")
-                if not hist.empty and len(hist) >= 1:
-                    last_row = hist.iloc[-1]
-                    prev_close = last_row['Open']
-                    if len(hist) > 1:
-                        prev_close = hist.iloc[-2]['Close']
-                    
-                    current = float(last_row['Close'])
-                    change = current - prev_close
-                    pct_change = (change / prev_close) * 100 if prev_close else 0.0
-                    
-                    indices_data[key] = {
-                        "name": key.replace("_", " "),
-                        "value": round(current, 2),
-                        "change": round(change, 2),
-                        "change_percent": round(pct_change, 2)
-                    }
-                else:
-                    raise ValueError("Empty index series returned")
-            except Exception as e:
-                print(f"yfinance index query throttled for {ticker_symbol} ({str(e)}). Serving baseline metrics.")
-                CircuitBreaker.record_failure()
-                
-                dev = random.uniform(-0.012, 0.012)
-                current = base_val * (1 + dev)
-                change = current - base_val
-                pct_change = dev * 100
-                indices_data[key] = {
-                    "name": key.replace("_", " "),
-                    "value": round(current, 2),
-                    "change": round(change, 2),
-                    "change_percent": round(pct_change, 2)
-                }
-
-        # 2. Market Breadth calculation based on Nifty returns
-        nifty_change = indices_data.get("NIFTY_50", {}).get("change_percent", 0.0)
-        base_adv = 25 + int(nifty_change * 12)
-        advances = max(5, min(45, base_adv + random.randint(-3, 3)))
-        declines = 50 - advances
-        breadth = {"advances": advances, "declines": declines}
-
-        # 3. FII & DII flow aggregates (in Cr)
-        fii_buy = random.randint(7000, 14000)
-        fii_sell = fii_buy - int(nifty_change * 2500) + random.randint(-400, 400)
-        fii_net = fii_buy - fii_sell
-        
-        dii_buy = random.randint(5500, 10500)
-        dii_sell = dii_buy - int(nifty_change * 1200) + random.randint(-300, 300)
-        dii_net = dii_buy - dii_sell
-
-        fii_dii = {
-            "fii": {"buy": fii_buy, "sell": fii_sell, "net": fii_net},
-            "dii": {"buy": dii_buy, "sell": dii_sell, "net": dii_net}
-        }
-
-        # 4. Sector Heatmap
-        sectors = ["Technology", "Financial Services", "Energy", "Consumer Defensive", "Consumer Cyclical", "Communication Services", "Healthcare", "Basic Materials"]
-        heatmap = []
-        for s in sectors:
-            change = round(nifty_change + random.uniform(-1.0, 1.0), 2)
-            heatmap.append({"sector": s, "change_percent": change})
-
-        # 5. Dynamic Gainers and Losers
-        watch_list = ["RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS", "BHARTIARTL.NS", "ITC.NS", "TATAMOTORS.NS"]
-        stock_changes = []
-        
-        for symbol in watch_list:
-            profile = StockService.get_stock_profile(symbol)
-            if isinstance(profile, dict) and "live_price" in profile:
-                stock_changes.append({
-                    "symbol": symbol,
-                    "name": profile.get("name", symbol.split(".")[0]),
-                    "price": profile["live_price"],
-                    "change": profile.get("price_change", 0.0),
-                    "change_percent": profile.get("price_change_percent", 0.0),
-                    "volume": profile.get("volume", 1000000)
-                })
+            pct = float(q.get("price_change_percent") or 0.0)
+            chg = float(q.get("price_change") or 0.0)
+            if chg > 0:
+                advances += 1
+            elif chg < 0:
+                declines += 1
+            else:
+                unchanged += 1
+            stock_changes.append({
+                "symbol": sym,
+                "instrument_key": q.get("instrument_key"),
+                "name": q.get("name", sym),
+                "price": ltp,
+                "change": chg,
+                "change_percent": pct,
+                "volume": q.get("volume") or 0,
+                "exchange_timestamp": q.get("exchange_timestamp"),
+                "data_status": q.get("data_status", auth.get("status")),
+            })
 
         stock_changes.sort(key=lambda x: x["change_percent"], reverse=True)
-        top_gainers = stock_changes[:4] if len(stock_changes) >= 4 else stock_changes
-        top_losers = list(reversed(stock_changes[-4:])) if len(stock_changes) >= 4 else []
+        top_gainers = [s for s in stock_changes if s["change_percent"] >= 0][:5]
+        top_losers = [s for s in reversed(stock_changes) if s["change_percent"] < 0][:5]
+        most_active = sorted(stock_changes, key=lambda x: x["volume"], reverse=True)[:5]
+        trending = sorted(stock_changes, key=lambda x: abs(x["change_percent"]), reverse=True)[:5]
 
-        # 6. Most Active & Trending
-        most_active = sorted(stock_changes, key=lambda x: x["volume"], reverse=True)[:4]
-        trending = sorted(stock_changes, key=lambda x: abs(x["change_percent"]), reverse=True)[:4]
+        breadth = {
+            "advances": advances,
+            "declines": declines,
+            "unchanged": unchanged,
+            "sample_size": len(stock_changes),
+            "note": "Computed from tracked NSE large-cap basket" if stock_changes else "Unavailable while Upstox is disconnected",
+        }
 
-        # 7. Fetch news & aggregate sentiments
-        market_news = NewsService.get_market_news()
-        headlines = [item["title"] for item in market_news if "title" in item]
-        sentiment_summary = SentimentService.aggregate_sentiments(headlines)
+        # 3. Real News & Sentiment
+        news_detailed = NewsService.get_market_news_detailed()
 
         return {
+            "provider": "Upstox",
+            "data_status": auth.get("status", "API_DISCONNECTED"),
+            "authenticated": auth.get("authenticated", False),
+            "websocket_status": ws_status.get("websocket_status"),
+            "error": auth.get("error"),
+            "last_updated": datetime.now(IST).isoformat(),
             "indices": indices_data,
             "gainers": top_gainers,
             "losers": top_losers,
             "most_active": most_active,
             "trending": trending,
             "breadth": breadth,
-            "fii_dii": fii_dii,
-            "heatmap": heatmap,
-            "news": market_news[:6],
-            "market_sentiment": sentiment_summary
+            "news": news_detailed.get("news", [])[:6],
+            "news_status": news_detailed.get("status"),
+            "news_error": news_detailed.get("error"),
+            "market_sentiment": news_detailed.get("sentiment_summary", {}),
         }
 
     @staticmethod
-    def get_system_notifications(user_id):
-        notifications = []
-        
-        # 1. Check VIX spike
+    def get_system_notifications(user_id: str) -> List[Dict[str, Any]]:
+        notifications: List[Dict[str, Any]] = []
+
+        auth = UpstoxAuthService.get_status()
+        if not auth.get("authenticated"):
+            notifications.append({
+                "type": "UPSTOX_AUTH",
+                "title": f"Upstox {auth.get('status', 'DISCONNECTED')}",
+                "message": auth.get("error") or "Configure valid Upstox credentials in backend/.env to stream live data.",
+                "severity": "warning",
+            })
+            return notifications
+
+        # 1. India VIX alert
         vix_data = IndiaVixService.get_vix_data()
-        vix_val = vix_data.get("vix_value", 14.25)
-        if vix_val > 18.0:
-            notifications.append({
-                "type": "VIX_SPIKE",
-                "title": "India VIX Spike Alert",
-                "message": f"India VIX is elevated at {vix_val:.2f}. Volatility is rising. Defensive options hedges suggested.",
-                "severity": "high"
-            })
-        else:
-            notifications.append({
-                "type": "VIX_NORMAL",
-                "title": "Volatility Stable",
-                "message": f"India VIX is comfortable at {vix_val:.2f}. Standard equity accumulation active.",
-                "severity": "info"
-            })
-            
-        # 2. Check Watchlist limits
+        vix_val = vix_data.get("vix_value")
+        if vix_val is not None:
+            if vix_val > 18.0:
+                notifications.append({
+                    "type": "VIX_SPIKE",
+                    "title": "India VIX Elevated",
+                    "message": f"India VIX is at {vix_val:.2f} ({vix_data.get('regime')}). Expect wider swings.",
+                    "severity": "high",
+                })
+            else:
+                notifications.append({
+                    "type": "VIX_NORMAL",
+                    "title": f"India VIX {vix_data.get('regime', 'MODERATE')}",
+                    "message": f"India VIX is at {vix_val:.2f}. {vix_data.get('description', '')}",
+                    "severity": "info",
+                })
+
+        # 2. Watchlist triggers
         from backend.server.services.watchlist_service import WatchlistService
         watchlist = WatchlistService.get_watchlist_items(user_id)
-        for item in watchlist:
-            if item.get("target_reached"):
-                notifications.append({
-                    "type": "TARGET_REACHED",
-                    "title": "Target Price Reached",
-                    "message": f"{item['symbol']} reached target of ₹{item['target_price']}. Current: ₹{item['current_price']}.",
-                    "severity": "success"
-                })
-            if item.get("stop_loss_triggered"):
-                notifications.append({
-                    "type": "SL_TRIGGERED",
-                    "title": "Stop Loss Triggered",
-                    "message": f"{item['symbol']} triggered stop-loss limit of ₹{item['stop_loss']}. Current: ₹{item['current_price']}.",
-                    "severity": "danger"
-                })
-                
-        # 3. Indicator crossovers for core watchlist stocks
-        from backend.server.services.indicator_service import IndicatorService
-        for sym in ["RELIANCE.NS", "TCS.NS"]:
-            ind_res = IndicatorService.calculate_indicators(sym)
-            if not isinstance(ind_res, dict) or "error" in ind_res:
-                continue
-            rsi = ind_res["indicators"].get("RSI")
-            if rsi is not None:
-                if rsi < 35:
+        if isinstance(watchlist, list):
+            for item in watchlist:
+                if item.get("target_reached"):
                     notifications.append({
-                        "type": "RSI_OVERSOLD",
-                        "title": "RSI Oversold Crossover",
-                        "message": f"{sym} RSI dipped to {rsi:.2f} (Oversold). Potential buy reversal zone.",
-                        "severity": "success"
+                        "type": "TARGET_REACHED",
+                        "title": "Target Price Reached",
+                        "message": f"{item['symbol']} hit target ₹{item['target_price']} (LTP: ₹{item['current_price']}).",
+                        "severity": "success",
                     })
-                elif rsi > 70:
+                if item.get("stop_loss_triggered"):
                     notifications.append({
-                        "type": "RSI_OVERBOUGHT",
-                        "title": "RSI Overbought Alert",
-                        "message": f"{sym} RSI rose to {rsi:.2f} (Overbought). Profit booking suggested.",
-                        "severity": "warning"
+                        "type": "SL_TRIGGERED",
+                        "title": "Stop Loss Triggered",
+                        "message": f"{item['symbol']} triggered stop-loss ₹{item['stop_loss']} (LTP: ₹{item['current_price']}).",
+                        "severity": "danger",
                     })
-            
-            macd = ind_res["indicators"].get("MACD", 0.0)
-            sig = ind_res["indicators"].get("MACD_Signal", 0.0)
-            if macd > sig:
-                notifications.append({
-                    "type": "MACD_BULLISH",
-                    "title": "MACD Bullish Cross",
-                    "message": f"{sym} MACD line crossed above Signal. Bullish momentum active.",
-                    "severity": "success"
-                })
 
-        # Sort: priority high first, success, warning, info
+        # 3. RSI / MACD technical alerts on core large caps
+        for sym in ("RELIANCE.NS", "TCS.NS"):
+            ind_res = IndicatorService.calculate_indicators(sym)
+            if isinstance(ind_res, dict) and "error" not in ind_res:
+                rsi = ind_res["indicators"].get("RSI")
+                if rsi is not None:
+                    if rsi < 30:
+                        notifications.append({
+                            "type": "RSI_OVERSOLD",
+                            "title": "RSI Oversold",
+                            "message": f"{sym} RSI is {rsi:.2f} (<30).",
+                            "severity": "success",
+                        })
+                    elif rsi > 70:
+                        notifications.append({
+                            "type": "RSI_OVERBOUGHT",
+                            "title": "RSI Overbought",
+                            "message": f"{sym} RSI is {rsi:.2f} (>70).",
+                            "severity": "warning",
+                        })
+
         severity_rank = {"high": 1, "danger": 2, "warning": 3, "success": 4, "info": 5}
         notifications.sort(key=lambda x: severity_rank.get(x["severity"], 9))
-        
         return notifications
-

@@ -10,7 +10,7 @@ import {
   FiBookOpen, 
   FiMessageSquare, 
   FiUser, 
-  FiSettings, 
+  FiLayers,
   FiLogOut 
 } from 'react-icons/fi';
 
@@ -21,6 +21,7 @@ const Sidebar = () => {
   const navItems = [
     { name: 'Market Overview', path: '/', icon: <FiLayout /> },
     { name: 'Stock Analysis', path: '/stocks', icon: <FiBarChart2 /> },
+    { name: 'F&O & Option Chain', path: '/fno', icon: <FiLayers /> },
     { name: 'My Portfolio', path: '/portfolio', icon: <FiBriefcase /> },
     { name: 'Watchlist', path: '/watchlist', icon: <FiEye /> },
     { name: 'ML Predictions', path: '/predictions', icon: <FiCpu /> },
